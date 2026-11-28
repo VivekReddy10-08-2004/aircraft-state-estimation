@@ -192,9 +192,62 @@ These are engineering-validation results from one global hour, not final
 research conclusions. Many tracks are truncated by the hourly file boundaries,
 and the data does not yet provide date-level generalization tests.
 
-## Using future Trino data
+## OpenSky Trino access
 
-The Trino adapter accepts a query result as a Pandas DataFrame:
+OpenSky's historical database is hosted remotely. This project installs the
+Trino command-line client used to query it; it does not install a local Trino
+server.
+
+Install the pinned, checksum-verified CLI in `.tools/trino`:
+
+```bash
+./scripts/install_trino_cli.sh
+```
+
+Java 11 or newer is required. The installed binary is intentionally ignored by
+Git and can be recreated at any time with the installer.
+
+Trino access must first be approved for your OpenSky account. Add your
+lowercase OpenSky **website username** to the existing `.env` file:
+
+```dotenv
+OPENSKY_TRINO_USERNAME=your_opensky_username
+```
+
+The REST API's `OPENSKY_CLIENT_ID` and `OPENSKY_CLIENT_SECRET` are separate
+credentials and do not grant Trino access. Do not commit `.env` or a Trino
+password. Start an authenticated CLI session with:
+
+```bash
+uv run python scripts/opensky_trino.py
+```
+
+The launcher uses OpenSky's required server, `minio` catalog, `osky` schema,
+and browser-based external authentication. A safe first command is:
+
+```sql
+SHOW TABLES;
+```
+
+Every state-vector query must filter the `hour` partition. For example:
+
+```sql
+SELECT time, icao24, lat, lon, velocity, heading, vertrate,
+       callsign, onground, alert, spi, squawk, baroaltitude,
+       geoaltitude, lastposupdate, lastcontact, serials, hour
+FROM state_vectors_data4
+WHERE hour = 1642402800
+  AND time - lastcontact <= 15
+LIMIT 1000;
+```
+
+See the [official OpenSky Trino documentation](https://openskynetwork.github.io/opensky-api/trino.html)
+before expanding a query. OpenSky enforces partition filters, concurrency
+limits, scan limits, and a maximum query duration.
+
+For Python workflows, `pyopensky` and its Trino Python client dependency are
+installed by `uv sync`. The project adapter accepts a query result as a Pandas
+DataFrame:
 
 ```python
 from aircraft_state_estimation.data import normalize_trino_result
@@ -210,6 +263,23 @@ normalized = normalize_trino_result(
 The resulting DataFrame uses the same columns as archive-normalized data and can
 be passed directly into trajectory construction, coordinate conversion,
 windowing, and evaluation.
+
+### Screen candidate telemetry regions
+
+Run the reproducible regional telemetry-quality screen with:
+
+```bash
+uv run python scripts/screen_telemetry_regions.py
+```
+
+The script executes four sequential queries, each restricted to one explicit
+`hour` partition. It ranks six candidate U.S. regions using stale-position,
+stale-contact, observation-gap, and receiver-redundancy metrics, then writes
+the detailed and ranked CSV files under `artifacts/telemetry-screening/`.
+It reuses one authenticated connection and checkpoints each completed hour, so
+a rerun resumes instead of repeating successful queries.
+The ranking is a candidate-selection diagnostic, not evidence that geography
+causes telemetry delay.
 
 ## Tests and code quality
 

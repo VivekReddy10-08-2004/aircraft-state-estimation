@@ -12,8 +12,16 @@ wheels/
 # Local credentials and environment configuration
 .env
 credentials.json
+.agents/*
+/personal_docs/
+
+
+# Workspace-installed command-line tools
+.tools/
+/trino
+/trino-cli-*-executable.jar
 
 # Generated data and tool caches
-data/
+/data/
 artifacts/
 .ruff_cache/
