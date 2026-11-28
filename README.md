@@ -25,8 +25,10 @@ The initial data-pipeline and baseline milestone is implemented:
 - run the constant-velocity dead-reckoning baseline; and
 - calculate position, altitude, velocity, and inference-latency metrics.
 
-The EKF, telemetry degradation simulator, GRU, and LSTM are planned subsequent
-stages.
+The deterministic telemetry-degradation simulator, delay-aware EKF, and shared
+GRU/LSTM training framework are also implemented and covered by synthetic
+causality and model-contract tests. Final neural-network training and the
+multi-date comparison remain pending a sufficiently broad historical dataset.
 
 ## Pipeline overview
 

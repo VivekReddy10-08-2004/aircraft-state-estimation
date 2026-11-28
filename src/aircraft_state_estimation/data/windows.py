@@ -25,6 +25,12 @@ DEFAULT_TARGETS = (
     "velocity_north_mps",
     "velocity_up_mps",
 )
+CAUSAL_STATE_FEATURES = DEFAULT_TARGETS
+CAUSAL_CONTEXT_FEATURES = (
+    "telemetry_age_s",
+    "simulated_delay_s",
+    "missing_indicator",
+)
 
 
 @dataclass(frozen=True)
@@ -47,6 +53,22 @@ class WindowConfig:
                 "prediction horizon must be divisible by sample interval"
             )
         return self.prediction_horizon_seconds // self.sample_interval_seconds
+
+
+@dataclass(frozen=True)
+class CausalWindowConfig:
+    """Shape constraints for real-time windows built from arrival schedules."""
+
+    history_steps: int = 12
+    minimum_observations: int = 2
+
+    def __post_init__(self) -> None:
+        if self.history_steps <= 0:
+            raise ValueError("history_steps must be positive")
+        if not 1 <= self.minimum_observations <= self.history_steps:
+            raise ValueError(
+                "minimum_observations must be between 1 and history_steps"
+            )
 
 
 @dataclass
@@ -128,6 +150,96 @@ def build_fixed_windows(
         targets=np.stack(target_batches) if target_batches else np.empty(target_shape),
         metadata=pd.DataFrame(metadata),
         feature_names=feature_columns,
+        target_names=target_columns,
+    )
+
+
+def build_causal_sequence_windows(
+    degraded: pd.DataFrame,
+    *,
+    config: CausalWindowConfig | None = None,
+    state_columns: tuple[str, ...] = CAUSAL_STATE_FEATURES,
+    target_columns: tuple[str, ...] = DEFAULT_TARGETS,
+) -> WindowDataset:
+    """Build padded sequence windows using only telemetry available by target time."""
+    config = config or CausalWindowConfig()
+    required = {
+        "trajectory_id",
+        "icao24",
+        "partition",
+        "event_time_s",
+        "arrival_time_s",
+        "simulated_delay_s",
+        "is_dropped",
+        "degradation_scenario_id",
+        *state_columns,
+        *target_columns,
+    }
+    missing = required - set(degraded.columns)
+    if missing:
+        raise ValueError(f"Missing causal-window columns: {sorted(missing)}")
+
+    feature_names = (*state_columns, *CAUSAL_CONTEXT_FEATURES)
+    feature_batches: list[np.ndarray] = []
+    target_batches: list[np.ndarray] = []
+    metadata: list[dict[str, object]] = []
+
+    for trajectory_id, group in degraded.groupby("trajectory_id", sort=False):
+        truth = group.sort_values("event_time_s", kind="stable")
+        retained = group.loc[~group["is_dropped"]].dropna(
+            subset=["arrival_time_s", *state_columns]
+        )
+        for target in truth.itertuples(index=False):
+            target_time = float(target.event_time_s)
+            available = retained.loc[
+                retained["arrival_time_s"].le(target_time)
+                & retained["event_time_s"].le(target_time)
+            ].sort_values(["event_time_s", "arrival_time_s"], kind="stable")
+            if len(available) < config.minimum_observations:
+                continue
+            selected = available.tail(config.history_steps)
+            values = np.zeros(
+                (config.history_steps, len(feature_names)), dtype=np.float64
+            )
+            values[:, -1] = 1.0
+            start = config.history_steps - len(selected)
+            state_values = selected[list(state_columns)].to_numpy(dtype=np.float64)
+            ages = target_time - selected["event_time_s"].to_numpy(dtype=float)
+            delays = selected["simulated_delay_s"].to_numpy(dtype=float)
+            values[start:, : len(state_columns)] = state_values
+            values[start:, len(state_columns)] = ages
+            values[start:, len(state_columns) + 1] = delays
+            values[start:, len(state_columns) + 2] = 0.0
+
+            target_values = np.asarray(
+                [getattr(target, column) for column in target_columns], dtype=float
+            )
+            if np.isnan(target_values).any():
+                continue
+            latest_event_time = float(selected["event_time_s"].iloc[-1])
+            feature_batches.append(values)
+            target_batches.append(target_values)
+            metadata.append(
+                {
+                    "trajectory_id": trajectory_id,
+                    "icao24": target.icao24,
+                    "partition": target.partition,
+                    "observation_time_s": latest_event_time,
+                    "target_time_s": target_time,
+                    "prediction_horizon_s": target_time - latest_event_time,
+                    "degradation_scenario_id": target.degradation_scenario_id,
+                }
+            )
+
+    feature_shape = (0, config.history_steps, len(feature_names))
+    target_shape = (0, len(target_columns))
+    return WindowDataset(
+        features=(
+            np.stack(feature_batches) if feature_batches else np.empty(feature_shape)
+        ),
+        targets=np.stack(target_batches) if target_batches else np.empty(target_shape),
+        metadata=pd.DataFrame(metadata),
+        feature_names=feature_names,
         target_names=target_columns,
     )
 
