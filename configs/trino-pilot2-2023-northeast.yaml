@@ -1,0 +1,19 @@
+# Pilot 2: same hour as pilot 1, full Northeast target region. Region size is
+# the only variable changed, to measure query time, row volume, and memory at
+# the scale planned for batch extraction. One partition only.
+source:
+  type: opensky_trino
+  start_hour_utc: 2023-01-16T18:00:00Z
+  end_hour_utc: 2023-01-16T19:00:00Z
+  region:
+    min_latitude_deg: 39.0
+    max_latitude_deg: 45.5
+    min_longitude_deg: -76.0
+    max_longitude_deg: -66.0
+  request_id: pilot2-2023-01-16T18-northeast
+
+normalization:
+  maximum_contact_age_s: 15.0
+  maximum_position_age_s: 15.0
+
+output_dir: artifacts/ingestion/trino-pilot2-2023-01-16T18-northeast

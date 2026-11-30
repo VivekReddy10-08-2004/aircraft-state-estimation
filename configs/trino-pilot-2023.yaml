@@ -1,0 +1,20 @@
+# One-hour Trino pilot: measure cadence, volume, and query time before any
+# batch extraction. Exactly one hour partition, small New York-area region.
+# No row limit: LIMIT without ORDER BY returns an arbitrary subset, which would
+# corrupt the cadence measurement this pilot exists to make.
+source:
+  type: opensky_trino
+  start_hour_utc: 2023-01-16T18:00:00Z
+  end_hour_utc: 2023-01-16T19:00:00Z
+  region:
+    min_latitude_deg: 40.0
+    max_latitude_deg: 42.0
+    min_longitude_deg: -75.0
+    max_longitude_deg: -72.0
+  request_id: pilot-2023-01-16T18-nyc
+
+normalization:
+  maximum_contact_age_s: 15.0
+  maximum_position_age_s: 15.0
+
+output_dir: artifacts/ingestion/trino-pilot-2023-01-16T18

@@ -60,6 +60,14 @@ target-version = "py311"
 [tool.mypy]
 ignore_missing_imports = true
 
+[tool.uv.sources]
+torch = { index = "pytorch-cu128" }
+
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true
+
 [project.scripts]
 aircraft-state-estimation = "aircraft_state_estimation:main"
 normalize-opensky = "aircraft_state_estimation.data.cli:main"
