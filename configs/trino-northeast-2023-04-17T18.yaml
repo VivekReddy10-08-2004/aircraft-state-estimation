@@ -1,0 +1,18 @@
+# Seasonal hour (Northeast region, same box and hour-of-day as pilot 2, which
+# serves as the January 2023 hour). One partition only.
+source:
+  type: opensky_trino
+  start_hour_utc: 2023-04-17T18:00:00Z
+  end_hour_utc: 2023-04-17T19:00:00Z
+  region:
+    min_latitude_deg: 39.0
+    max_latitude_deg: 45.5
+    min_longitude_deg: -76.0
+    max_longitude_deg: -66.0
+  request_id: northeast-2023-04-17T18
+
+normalization:
+  maximum_contact_age_s: 15.0
+  maximum_position_age_s: 15.0
+
+output_dir: artifacts/ingestion/trino-northeast-2023-04-17T18
