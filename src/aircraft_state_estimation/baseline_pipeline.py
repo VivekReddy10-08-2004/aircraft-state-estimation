@@ -8,6 +8,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
+import pandas as pd
 import yaml
 
 from aircraft_state_estimation.data import (
@@ -20,6 +21,7 @@ from aircraft_state_estimation.data import (
     clean_state_vectors,
     construct_trajectories,
     create_split_manifest,
+    load_ingestion_output,
     load_opensky_archive,
     quality_report,
     save_window_dataset,
@@ -36,32 +38,33 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Build trajectory artifacts and the dead-reckoning baseline"
     )
-    parser.add_argument("archive", type=Path)
+    parser.add_argument("archive", type=Path, nargs="?")
+    parser.add_argument("--ingestion-output", type=Path)
     parser.add_argument("--config", type=Path, default=Path("configs/baseline.yaml"))
     parser.add_argument("--output-root", type=Path, default=Path("artifacts/baseline"))
     parser.add_argument(
         "--nrows", type=int, help="Development-only limit passed to pandas"
     )
-    return parser.parse_args()
+    args = parser.parse_args()
+    if (args.archive is None) == (args.ingestion_output is None):
+        parser.error("provide exactly one of archive or --ingestion-output")
+    return args
 
 
-def _dataclass_config(
-    config: dict[str, Any], section: str, cls: type[Any]
-) -> Any:
+def _dataclass_config(config: dict[str, Any], section: str, cls: type[Any]) -> Any:
     return cls(**config.get(section, {}))
 
 
 def run_pipeline(
-    archive: Path,
+    archive: Path | None,
     *,
     settings: dict[str, Any],
     output_root: Path,
     nrows: int | None = None,
+    ingestion_output: Path | None = None,
 ) -> None:
     normalization = _dataclass_config(settings, "normalization", NormalizationConfig)
-    trajectory_config = _dataclass_config(
-        settings, "trajectories", TrajectoryConfig
-    )
+    trajectory_config = _dataclass_config(settings, "trajectories", TrajectoryConfig)
     split_config = _dataclass_config(settings, "split", SplitConfig)
     window_config = _dataclass_config(settings, "windows", WindowConfig)
     horizons = tuple(settings.get("baseline", {}).get("horizons_s", [10, 20, 30, 60]))
@@ -72,17 +75,29 @@ def run_pipeline(
     for directory in (interim, processed, evaluation):
         directory.mkdir(parents=True, exist_ok=True)
 
-    read_options = {"nrows": nrows} if nrows is not None else None
-    normalized = load_opensky_archive(
-        archive, config=normalization, read_csv_options=read_options
-    )
-    cleaned = clean_state_vectors(normalized, config=normalization)
+    if ingestion_output is not None:
+        if nrows is not None:
+            raise ValueError("--nrows is only supported for archive input")
+        cleaned, ingestion_manifest = load_ingestion_output(ingestion_output)
+        normalized_path = ingestion_output / "normalized.parquet"
+        normalized = (
+            pd.read_parquet(normalized_path)
+            if normalized_path.is_file()
+            else cleaned.copy()
+        )
+    else:
+        if archive is None:
+            raise ValueError("archive or ingestion_output is required")
+        ingestion_manifest = None
+        read_options = {"nrows": nrows} if nrows is not None else None
+        normalized = load_opensky_archive(
+            archive, config=normalization, read_csv_options=read_options
+        )
+        cleaned = clean_state_vectors(normalized, config=normalization)
     normalized.to_parquet(interim / "normalized.parquet", index=False)
     cleaned.to_parquet(interim / "cleaned.parquet", index=False)
 
-    trajectories, summary = construct_trajectories(
-        cleaned, config=trajectory_config
-    )
+    trajectories, summary = construct_trajectories(cleaned, config=trajectory_config)
     trajectories = add_local_enu_coordinates(trajectories)
     manifest = create_split_manifest(summary, config=split_config)
     trajectories = trajectories.merge(
@@ -101,7 +116,9 @@ def run_pipeline(
 
     predictions = predict_dead_reckoning(eligible, horizons_s=horizons)
     predictions = add_error_columns(predictions)
-    predictions.to_parquet(evaluation / "dead_reckoning_predictions.parquet", index=False)
+    predictions.to_parquet(
+        evaluation / "dead_reckoning_predictions.parquet", index=False
+    )
     metrics = summarize_errors(predictions)
     metrics.to_csv(evaluation / "dead_reckoning_metrics.csv", index=False)
 
@@ -119,6 +136,8 @@ def run_pipeline(
         "windows": asdict(window_config),
         "baseline": {"horizons_s": list(horizons)},
     }
+    if ingestion_manifest is not None:
+        audit["ingestion_manifest"] = ingestion_manifest
     (output_root / "run_report.json").write_text(
         json.dumps(audit, indent=2, sort_keys=True) + "\n"
     )
@@ -139,6 +158,7 @@ def main() -> None:
         settings=settings,
         output_root=args.output_root,
         nrows=args.nrows,
+        ingestion_output=args.ingestion_output,
     )
 
 

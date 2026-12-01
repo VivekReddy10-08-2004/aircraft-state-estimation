@@ -15,6 +15,7 @@ from aircraft_state_estimation.data import (
     OpenSkyTrinoAdapter,
     build_adapter,
     load_ingestion_config,
+    load_ingestion_output,
     normalize_state_vectors,
     run_ingestion,
 )
@@ -157,9 +158,7 @@ def test_run_ingestion_writes_auditable_artifacts(tmp_path: Path) -> None:
         "quality-report.json",
         "ingestion-manifest.json",
     }
-    saved_manifest = json.loads(
-        (output_dir / "ingestion-manifest.json").read_text()
-    )
+    saved_manifest = json.loads((output_dir / "ingestion-manifest.json").read_text())
     report = json.loads((output_dir / "quality-report.json").read_text())
     assert saved_manifest == manifest
     assert report["input_rows"] == 1
@@ -181,3 +180,21 @@ def test_run_ingestion_requires_explicit_overwrite(tmp_path: Path) -> None:
 
     replacement = run_ingestion(config, adapter=adapter, overwrite=True)
     assert replacement["normalized_rows"] == 1
+
+
+def test_load_ingestion_output_requires_and_validates_manifest(tmp_path: Path) -> None:
+    output_dir = tmp_path / "output"
+    config = IngestionConfig(
+        source=ArchiveSourceConfig(tmp_path / "unused.tar"),
+        normalization=NormalizationConfig(),
+        output_dir=output_dir,
+    )
+    manifest = run_ingestion(config, adapter=StaticAdapter(normalized_frame()))
+
+    cleaned, loaded_manifest = load_ingestion_output(output_dir)
+
+    assert len(cleaned) == 1
+    assert loaded_manifest == manifest
+    (output_dir / "ingestion-manifest.json").unlink()
+    with pytest.raises(FileNotFoundError, match="manifest"):
+        load_ingestion_output(output_dir)

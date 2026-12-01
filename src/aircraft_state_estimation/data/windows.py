@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
 
 import numpy as np
 import pandas as pd
+
+from .degradation import build_accepted_input_stream
 
 DEFAULT_FEATURES = (
     "east_m",
@@ -49,9 +52,7 @@ class WindowConfig:
     @property
     def horizon_steps(self) -> int:
         if self.prediction_horizon_seconds % self.sample_interval_seconds:
-            raise ValueError(
-                "prediction horizon must be divisible by sample interval"
-            )
+            raise ValueError("prediction horizon must be divisible by sample interval")
         return self.prediction_horizon_seconds // self.sample_interval_seconds
 
 
@@ -66,9 +67,7 @@ class CausalWindowConfig:
         if self.history_steps <= 0:
             raise ValueError("history_steps must be positive")
         if not 1 <= self.minimum_observations <= self.history_steps:
-            raise ValueError(
-                "minimum_observations must be between 1 and history_steps"
-            )
+            raise ValueError("minimum_observations must be between 1 and history_steps")
 
 
 @dataclass
@@ -145,7 +144,9 @@ def build_fixed_windows(
     target_shape = (0, len(target_columns))
     return WindowDataset(
         features=(
-            np.stack(feature_batches) if feature_batches else np.empty(feature_shape)
+            np.stack(feature_batches)
+            if feature_batches
+            else np.empty(feature_shape, dtype=np.float32)
         ),
         targets=np.stack(target_batches) if target_batches else np.empty(target_shape),
         metadata=pd.DataFrame(metadata),
@@ -160,8 +161,10 @@ def build_causal_sequence_windows(
     config: CausalWindowConfig | None = None,
     state_columns: tuple[str, ...] = CAUSAL_STATE_FEATURES,
     target_columns: tuple[str, ...] = DEFAULT_TARGETS,
+    maximum_windows_per_partition: dict[str, int] | None = None,
+    random_seed: int = 42,
 ) -> WindowDataset:
-    """Build padded sequence windows using only telemetry available by target time."""
+    """Build causal windows in one pass over arrivals for each trajectory."""
     config = config or CausalWindowConfig()
     required = {
         "trajectory_id",
@@ -180,64 +183,134 @@ def build_causal_sequence_windows(
         raise ValueError(f"Missing causal-window columns: {sorted(missing)}")
 
     feature_names = (*state_columns, *CAUSAL_CONTEXT_FEATURES)
-    feature_batches: list[np.ndarray] = []
-    target_batches: list[np.ndarray] = []
+    limits = maximum_windows_per_partition
+    if limits is not None:
+        if not limits or any(
+            isinstance(count, bool) or not isinstance(count, int) or count <= 0
+            for count in limits.values()
+        ):
+            raise ValueError("maximum windows per partition must be positive integers")
+        offsets: dict[str, int] = {}
+        capacity = 0
+        for partition, count in limits.items():
+            offsets[partition] = capacity
+            capacity += count
+        seen = {partition: 0 for partition in limits}
+        filled = {partition: 0 for partition in limits}
+        rng = np.random.default_rng(random_seed)
+        sampled_metadata: list[dict[str, object] | None] = [None] * capacity
+    else:
+        capacity = len(degraded)
+        offsets = {}
+        seen = {}
+        filled = {}
+        rng = None
+        sampled_metadata = []
+    feature_values = np.zeros(
+        (capacity, config.history_steps, len(feature_names)), dtype=np.float32
+    )
+    feature_values[:, :, -1] = 1.0
+    target_values = np.empty((capacity, len(target_columns)), dtype=np.float32)
     metadata: list[dict[str, object]] = []
+    window_index = 0
 
-    for trajectory_id, group in degraded.groupby("trajectory_id", sort=False):
+    accepted_frame = build_accepted_input_stream(degraded)
+    for trajectory_id, group in accepted_frame.groupby("trajectory_id", sort=False):
         truth = group.sort_values("event_time_s", kind="stable")
-        retained = group.loc[~group["is_dropped"]].dropna(
-            subset=["arrival_time_s", *state_columns]
+        retained = (
+            group.loc[group["is_accepted_input"]]
+            .dropna(subset=["arrival_time_s", *state_columns])
+            .sort_values(["arrival_time_s", "event_time_s"], kind="stable")
+            .reset_index(drop=True)
         )
+        retained_states = retained[list(state_columns)].to_numpy(dtype=np.float32)
+        retained_event_times = retained["event_time_s"].to_numpy(dtype=float)
+        retained_arrival_times = retained["arrival_time_s"].to_numpy(dtype=float)
+        retained_delays = retained["simulated_delay_s"].to_numpy(dtype=np.float32)
+        arrival_index = 0
+        available: deque[int] = deque(maxlen=config.history_steps)
         for target in truth.itertuples(index=False):
             target_time = float(target.event_time_s)
-            available = retained.loc[
-                retained["arrival_time_s"].le(target_time)
-                & retained["event_time_s"].le(target_time)
-            ].sort_values(["event_time_s", "arrival_time_s"], kind="stable")
+            while (
+                arrival_index < len(retained)
+                and retained_arrival_times[arrival_index] <= target_time
+            ):
+                if retained_event_times[arrival_index] > target_time:
+                    raise ValueError("An observation arrived before its event time")
+                available.append(arrival_index)
+                arrival_index += 1
             if len(available) < config.minimum_observations:
                 continue
-            selected = available.tail(config.history_steps)
-            values = np.zeros(
-                (config.history_steps, len(feature_names)), dtype=np.float64
+            target_state = np.asarray(
+                [getattr(target, column) for column in target_columns],
+                dtype=np.float32,
             )
-            values[:, -1] = 1.0
-            start = config.history_steps - len(selected)
-            state_values = selected[list(state_columns)].to_numpy(dtype=np.float64)
-            ages = target_time - selected["event_time_s"].to_numpy(dtype=float)
-            delays = selected["simulated_delay_s"].to_numpy(dtype=float)
-            values[start:, : len(state_columns)] = state_values
-            values[start:, len(state_columns)] = ages
-            values[start:, len(state_columns) + 1] = delays
-            values[start:, len(state_columns) + 2] = 0.0
-
-            target_values = np.asarray(
-                [getattr(target, column) for column in target_columns], dtype=float
-            )
-            if np.isnan(target_values).any():
+            if np.isnan(target_state).any():
                 continue
-            latest_event_time = float(selected["event_time_s"].iloc[-1])
-            feature_batches.append(values)
-            target_batches.append(target_values)
-            metadata.append(
-                {
-                    "trajectory_id": trajectory_id,
-                    "icao24": target.icao24,
-                    "partition": target.partition,
-                    "observation_time_s": latest_event_time,
-                    "target_time_s": target_time,
-                    "prediction_horizon_s": target_time - latest_event_time,
-                    "degradation_scenario_id": target.degradation_scenario_id,
-                }
+            partition = str(target.partition)
+            if limits is None:
+                slot = window_index
+            else:
+                if partition not in limits:
+                    continue
+                seen[partition] += 1
+                limit = limits[partition]
+                if filled[partition] < limit:
+                    slot = offsets[partition] + filled[partition]
+                    filled[partition] += 1
+                else:
+                    assert rng is not None
+                    replacement = int(rng.integers(0, seen[partition]))
+                    if replacement >= limit:
+                        continue
+                    slot = offsets[partition] + replacement
+                feature_values[slot] = 0.0
+                feature_values[slot, :, -1] = 1.0
+            selected = np.fromiter(available, dtype=np.int64)
+            start = config.history_steps - len(selected)
+            feature_values[slot, start:, : len(state_columns)] = retained_states[
+                selected
+            ]
+            feature_values[slot, start:, len(state_columns)] = (
+                target_time - retained_event_times[selected]
             )
+            feature_values[slot, start:, len(state_columns) + 1] = retained_delays[
+                selected
+            ]
+            feature_values[slot, start:, len(state_columns) + 2] = 0.0
 
-    feature_shape = (0, config.history_steps, len(feature_names))
-    target_shape = (0, len(target_columns))
+            target_values[slot] = target_state
+            latest_event_time = float(retained_event_times[selected[-1]])
+            metadata_row = {
+                "trajectory_id": trajectory_id,
+                "icao24": target.icao24,
+                "partition": target.partition,
+                "observation_time_s": latest_event_time,
+                "target_time_s": target_time,
+                "prediction_horizon_s": target_time - latest_event_time,
+                "degradation_scenario_id": target.degradation_scenario_id,
+                "target_is_dropped": bool(target.is_dropped),
+            }
+            if limits is None:
+                metadata.append(metadata_row)
+                window_index += 1
+            else:
+                sampled_metadata[slot] = metadata_row
+
+    if limits is not None:
+        insufficient = {
+            partition: {"available": filled[partition], "required": limit}
+            for partition, limit in limits.items()
+            if filled[partition] < limit
+        }
+        if insufficient:
+            raise ValueError(f"Insufficient causal windows: {insufficient}")
+        metadata = [row for row in sampled_metadata if row is not None]
+        window_index = capacity
+
     return WindowDataset(
-        features=(
-            np.stack(feature_batches) if feature_batches else np.empty(feature_shape)
-        ),
-        targets=np.stack(target_batches) if target_batches else np.empty(target_shape),
+        features=feature_values[:window_index],
+        targets=target_values[:window_index],
         metadata=pd.DataFrame(metadata),
         feature_names=feature_names,
         target_names=target_columns,

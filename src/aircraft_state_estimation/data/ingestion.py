@@ -178,6 +178,34 @@ def run_ingestion(
     return manifest
 
 
+def load_ingestion_output(
+    output_directory: Path,
+) -> tuple[pd.DataFrame, dict[str, Any]]:
+    """Load a completed ingestion output only when its manifest is present."""
+    if not output_directory.is_dir():
+        raise NotADirectoryError(
+            f"Ingestion output is not a directory: {output_directory}"
+        )
+    manifest_path = output_directory / "ingestion-manifest.json"
+    cleaned_path = output_directory / "cleaned.parquet"
+    if not manifest_path.is_file():
+        raise FileNotFoundError(f"Missing ingestion manifest: {manifest_path}")
+    if not cleaned_path.is_file():
+        raise FileNotFoundError(f"Missing cleaned ingestion data: {cleaned_path}")
+    manifest = json.loads(manifest_path.read_text())
+    cleaned = pd.read_parquet(cleaned_path)
+    expected_rows = manifest.get("cleaned_rows")
+    if not isinstance(expected_rows, int) or expected_rows != len(cleaned):
+        raise ValueError(
+            "Ingestion manifest cleaned_rows does not match cleaned.parquet"
+        )
+    if manifest.get("schema_version") != SCHEMA_VERSION:
+        raise ValueError(
+            "Ingestion manifest schema version does not match the current schema"
+        )
+    return cleaned, manifest
+
+
 def _parse_source_config(raw: dict[str, Any]) -> SourceConfig:
     source_type = raw.get("type")
     if source_type == "opensky_archive":
@@ -186,7 +214,9 @@ def _parse_source_config(raw: dict[str, Any]) -> SourceConfig:
         if not isinstance(path, str) or not path.strip():
             raise ValueError("source.path must be a non-empty path string")
         nrows = raw.get("nrows")
-        if nrows is not None and (isinstance(nrows, bool) or not isinstance(nrows, int)):
+        if nrows is not None and (
+            isinstance(nrows, bool) or not isinstance(nrows, int)
+        ):
             raise ValueError("source.nrows must be an integer")
         return ArchiveSourceConfig(path=Path(path), nrows=nrows)
 
@@ -231,9 +261,7 @@ def _parse_source_config(raw: dict[str, Any]) -> SourceConfig:
             request_id=request_id,
         )
 
-    raise ValueError(
-        "source.type must be 'opensky_archive' or 'opensky_trino'"
-    )
+    raise ValueError("source.type must be 'opensky_archive' or 'opensky_trino'")
 
 
 def _parse_utc_hour(value: Any, name: str) -> int:
