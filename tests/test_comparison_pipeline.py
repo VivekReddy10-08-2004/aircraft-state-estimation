@@ -1,0 +1,104 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import torch
+
+from aircraft_state_estimation.comparison_pipeline import (
+    ComparisonConfig,
+    run_comparison,
+)
+from aircraft_state_estimation.data import (
+    CausalWindowConfig,
+    SplitConfig,
+    TrajectoryConfig,
+)
+from aircraft_state_estimation.models import RecurrentTrainingConfig
+
+torch.set_num_threads(1)
+
+
+def write_ingestion_output(path: Path) -> None:
+    rows = []
+    for aircraft_index in range(6):
+        icao24 = f"a{aircraft_index:05x}"
+        for step in range(12):
+            timestamp = float(step)
+            rows.append(
+                {
+                    "icao24": icao24,
+                    "timestamp_s": timestamp,
+                    "last_position_update_s": timestamp,
+                    "latitude_deg": 40.0 + aircraft_index * 0.01 + step * 0.0001,
+                    "longitude_deg": -73.0,
+                    "baro_altitude_m": 1000.0 + step,
+                    "geo_altitude_m": 1005.0 + step,
+                    "ground_speed_mps": 120.0,
+                    "heading_deg": 0.0,
+                    "vertical_rate_mps": 1.0,
+                }
+            )
+    frame = pd.DataFrame(rows)
+    path.mkdir()
+    frame.to_parquet(path / "cleaned.parquet", index=False)
+    (path / "ingestion-manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "1.0.0",
+                "run_id": "test-ingestion",
+                "source": "static_test",
+                "cleaned_rows": len(frame),
+            }
+        )
+    )
+
+
+def test_comparison_runner_smoke_test(tmp_path: Path) -> None:
+    ingestion = tmp_path / "ingestion"
+    output = tmp_path / "comparison"
+    write_ingestion_output(ingestion)
+    config = ComparisonConfig(
+        ingestion_output=ingestion,
+        output_dir=output,
+        trajectory=TrajectoryConfig(minimum_points=3),
+        split=SplitConfig(
+            train_fraction=0.5,
+            validation_fraction=1 / 3,
+            test_fraction=1 / 6,
+            random_seed=3,
+        ),
+        windows=CausalWindowConfig(history_steps=3, minimum_observations=2),
+        recurrent=RecurrentTrainingConfig(
+            hidden_size=4,
+            batch_size=4,
+            epochs=1,
+            random_seed=4,
+            device="cpu",
+        ),
+        delays_s=(0.0,),
+        loss_probabilities=(0.0,),
+        training_seed_base=100,
+        evaluation_seed_base=200,
+        training_windows_per_scenario=2,
+        validation_windows_per_scenario=1,
+    )
+
+    report = run_comparison(config)
+
+    assert report["evaluation_target_count"] > 0
+    assert len(report["scenarios"]) == 1
+    assert set(report["scenarios"][0]["models"]) == {
+        "dead_reckoning",
+        "ekf",
+        "gru",
+        "lstm",
+    }
+    assert (output / "run-report.json").is_file()
+    assert (output / "models" / "gru.pt").is_file()
+    assert (output / "metrics.csv").is_file()
+    schedule_manifests = list(output.glob("schedules/**/schedule-manifest.json"))
+    assert len(schedule_manifests) == 2
+    assert np.isfinite(report["training"]["gru"]["best_validation_mse"])

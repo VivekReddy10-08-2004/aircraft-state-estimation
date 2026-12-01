@@ -1,0 +1,38 @@
+ingestion_output: artifacts/ingestion/trino-pilot2-2023-01-16T18-northeast
+output_dir: artifacts/comparison/pilot2-2023-01-16T18-northeast
+
+trajectory:
+  maximum_gap_s: 120.0
+  maximum_implied_speed_mps: 450.0
+  minimum_points: 6
+  boundary_tolerance_s: 10.0
+
+split:
+  train_fraction: 0.70
+  validation_fraction: 0.15
+  test_fraction: 0.15
+  random_seed: 42
+
+windows:
+  history_steps: 30
+  minimum_observations: 2
+
+recurrent:
+  hidden_size: 64
+  num_layers: 1
+  dropout: 0.0
+  learning_rate: 0.001
+  batch_size: 1024
+  epochs: 3
+  random_seed: 42
+  device: auto
+
+scenarios:
+  delays_s: [0, 2, 5, 10, 15]
+  loss_probabilities: [0, 0.05, 0.10, 0.20]
+  training_seed_base: 10000
+  evaluation_seed_base: 20000
+
+mixture:
+  training_windows_per_scenario: 5000
+  validation_windows_per_scenario: 1000
