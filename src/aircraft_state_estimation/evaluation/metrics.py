@@ -5,6 +5,41 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
+HORIZON_BUCKET_EDGES = (0.0, 1.5, 3.5, 7.5, 12.5, 20.0, 60.0, np.inf)
+HORIZON_BUCKET_LABELS = (
+    "[0,1.5)",
+    "[1.5,3.5)",
+    "[3.5,7.5)",
+    "[7.5,12.5)",
+    "[12.5,20)",
+    "[20,60)",
+    "[60,inf)",
+)
+
+
+def add_horizon_bucket(
+    frame: pd.DataFrame,
+    *,
+    horizon_column: str = "prediction_horizon_s",
+) -> pd.DataFrame:
+    """Assign every nonnegative causal horizon to the fixed Task 7 bucket."""
+    if horizon_column not in frame:
+        raise ValueError(f"Missing horizon column: {horizon_column}")
+    horizon = pd.to_numeric(frame[horizon_column], errors="raise")
+    if horizon.isna().any() or horizon.lt(0).any():
+        raise ValueError("Prediction horizons must be complete and nonnegative")
+    result = frame.copy()
+    result["horizon_bucket"] = pd.cut(
+        horizon,
+        bins=HORIZON_BUCKET_EDGES,
+        labels=HORIZON_BUCKET_LABELS,
+        right=False,
+        include_lowest=True,
+    ).astype("string")
+    if result["horizon_bucket"].isna().any():
+        raise ValueError("Every prediction must map to exactly one horizon bucket")
+    return result
+
 
 def add_error_columns(predictions: pd.DataFrame) -> pd.DataFrame:
     """Add horizontal, vertical, 3-D position, and velocity errors."""
@@ -18,18 +53,12 @@ def add_error_columns(predictions: pd.DataFrame) -> pd.DataFrame:
     velocity_north_error = (
         df["predicted_velocity_north_mps"] - df["true_velocity_north_mps"]
     )
-    velocity_up_error = (
-        df["predicted_velocity_up_mps"] - df["true_velocity_up_mps"]
-    )
+    velocity_up_error = df["predicted_velocity_up_mps"] - df["true_velocity_up_mps"]
     df["horizontal_error_m"] = np.hypot(east_error, north_error)
     df["vertical_absolute_error_m"] = up_error.abs()
-    df["position_3d_error_m"] = np.sqrt(
-        east_error**2 + north_error**2 + up_error**2
-    )
+    df["position_3d_error_m"] = np.sqrt(east_error**2 + north_error**2 + up_error**2)
     df["velocity_error_mps"] = np.sqrt(
-        velocity_east_error**2
-        + velocity_north_error**2
-        + velocity_up_error**2
+        velocity_east_error**2 + velocity_north_error**2 + velocity_up_error**2
     )
     return df
 

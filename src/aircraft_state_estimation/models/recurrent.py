@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+from pathlib import Path
 from time import perf_counter_ns
 from typing import Literal
 
@@ -42,9 +43,7 @@ class RecurrentTrainingConfig:
         if not 0 <= self.dropout < 1:
             raise ValueError("dropout must be in [0, 1)")
         if self.learning_rate <= 0 or self.batch_size <= 0 or self.epochs <= 0:
-            raise ValueError(
-                "learning_rate, batch_size, and epochs must be positive"
-            )
+            raise ValueError("learning_rate, batch_size, and epochs must be positive")
 
 
 @dataclass(frozen=True)
@@ -111,6 +110,9 @@ class RecurrentTrainingResult:
     standardizer: SequenceStandardizer
     history: pd.DataFrame
     model_type: ModelType
+    config: RecurrentTrainingConfig
+    best_epoch: int
+    best_validation_mse: float
 
 
 class _ArraySequenceDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
@@ -197,6 +199,9 @@ def train_recurrent_model(
     device = torch.device(config.device)
     standardizer = fit_sequence_standardizer(dataset)
     training = dataset.metadata["partition"].eq("train").to_numpy()
+    validation = dataset.metadata["partition"].eq("validation").to_numpy()
+    if not validation.any():
+        raise ValueError("No windows found for partition 'validation'")
     features = standardizer.transform_features(dataset.features[training])
     targets = standardizer.transform_targets(dataset.targets[training])
     training_data = _ArraySequenceDataset(features, targets)
@@ -206,6 +211,15 @@ def train_recurrent_model(
         batch_size=config.batch_size,
         shuffle=True,
         generator=generator,
+    )
+    validation_data = _ArraySequenceDataset(
+        standardizer.transform_features(dataset.features[validation]),
+        standardizer.transform_targets(dataset.targets[validation]),
+    )
+    validation_loader = DataLoader(
+        validation_data,
+        batch_size=config.batch_size,
+        shuffle=False,
     )
     model = RecurrentStateEstimator(
         model_type=model_type,
@@ -218,6 +232,9 @@ def train_recurrent_model(
     optimizer = torch.optim.Adam(model.parameters(), lr=config.learning_rate)
     loss_function = nn.MSELoss()
     history: list[dict[str, float | int]] = []
+    best_validation_mse = float("inf")
+    best_epoch = 0
+    best_state: dict[str, torch.Tensor] | None = None
 
     for epoch in range(config.epochs):
         model.train()
@@ -234,17 +251,124 @@ def train_recurrent_model(
             batch_size = len(batch_features)
             total_loss += float(loss.detach()) * batch_size
             sample_count += batch_size
+        model.eval()
+        validation_loss = 0.0
+        validation_count = 0
+        with torch.no_grad():
+            for batch_features, batch_targets in validation_loader:
+                batch_features = batch_features.to(device)
+                batch_targets = batch_targets.to(device)
+                predictions = model(batch_features)
+                loss = loss_function(predictions, batch_targets)
+                batch_size = len(batch_features)
+                validation_loss += float(loss.detach()) * batch_size
+                validation_count += batch_size
+        validation_mse = validation_loss / validation_count
         history.append(
-            {"epoch": epoch + 1, "training_mse": total_loss / sample_count}
+            {
+                "epoch": epoch + 1,
+                "training_mse": total_loss / sample_count,
+                "validation_mse": validation_mse,
+            }
         )
+        if validation_mse < best_validation_mse:
+            best_validation_mse = validation_mse
+            best_epoch = epoch + 1
+            best_state = {
+                name: value.detach().cpu().clone()
+                for name, value in model.state_dict().items()
+            }
 
+    if best_state is None:
+        raise RuntimeError("Recurrent training did not produce a checkpoint")
+    model.load_state_dict(best_state)
     model.eval()
     return RecurrentTrainingResult(
         model=model,
         standardizer=standardizer,
         history=pd.DataFrame(history),
         model_type=model_type,
+        config=config,
+        best_epoch=best_epoch,
+        best_validation_mse=best_validation_mse,
     )
+
+
+def save_recurrent_checkpoint(
+    training_result: RecurrentTrainingResult,
+    path: Path,
+    *,
+    feature_names: tuple[str, ...],
+    target_names: tuple[str, ...],
+) -> None:
+    """Save the selected model and its training-only scaler together."""
+    model = training_result.model
+    payload = {
+        "schema_version": "1.0.0",
+        "model_type": training_result.model_type,
+        "training_config": asdict(training_result.config),
+        "input_size": model.recurrent.input_size,
+        "output_size": model.output.out_features,
+        "state_dict": {
+            name: value.detach().cpu() for name, value in model.state_dict().items()
+        },
+        "standardizer": {
+            "feature_mean": training_result.standardizer.feature_mean,
+            "feature_scale": training_result.standardizer.feature_scale,
+            "target_mean": training_result.standardizer.target_mean,
+            "target_scale": training_result.standardizer.target_scale,
+            "missing_indicator_index": training_result.standardizer.missing_indicator_index,
+        },
+        "feature_names": feature_names,
+        "target_names": target_names,
+        "history": training_result.history.to_dict(orient="records"),
+        "best_epoch": training_result.best_epoch,
+        "best_validation_mse": training_result.best_validation_mse,
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f".{path.name}.tmp")
+    torch.save(payload, temporary)
+    temporary.replace(path)
+
+
+def load_recurrent_checkpoint(
+    path: Path,
+    *,
+    device: str = "cpu",
+) -> tuple[RecurrentTrainingResult, tuple[str, ...], tuple[str, ...]]:
+    """Restore a recurrent model and scaler saved by this package."""
+    payload = torch.load(path, map_location=device, weights_only=False)
+    config_values = dict(payload["training_config"])
+    config_values["device"] = device
+    config = RecurrentTrainingConfig(**config_values)
+    model = RecurrentStateEstimator(
+        model_type=payload["model_type"],
+        input_size=int(payload["input_size"]),
+        output_size=int(payload["output_size"]),
+        hidden_size=config.hidden_size,
+        num_layers=config.num_layers,
+        dropout=config.dropout,
+    ).to(device)
+    model.load_state_dict(payload["state_dict"])
+    model.eval()
+    scaler = payload["standardizer"]
+    standardizer = SequenceStandardizer(
+        feature_mean=np.asarray(scaler["feature_mean"]),
+        feature_scale=np.asarray(scaler["feature_scale"]),
+        target_mean=np.asarray(scaler["target_mean"]),
+        target_scale=np.asarray(scaler["target_scale"]),
+        missing_indicator_index=scaler["missing_indicator_index"],
+    )
+    result = RecurrentTrainingResult(
+        model=model,
+        standardizer=standardizer,
+        history=pd.DataFrame(payload["history"]),
+        model_type=payload["model_type"],
+        config=config,
+        best_epoch=int(payload["best_epoch"]),
+        best_validation_mse=float(payload["best_validation_mse"]),
+    )
+    return result, tuple(payload["feature_names"]), tuple(payload["target_names"])
 
 
 def predict_recurrent_model(
@@ -303,7 +427,9 @@ def benchmark_recurrent_latency(
         return pd.DataFrame(columns=["latency_ns"])
     rng = np.random.default_rng(random_seed)
     indices = rng.choice(selected, size=min(sample_size, len(selected)), replace=False)
-    features = training_result.standardizer.transform_features(dataset.features[indices])
+    features = training_result.standardizer.transform_features(
+        dataset.features[indices]
+    )
     device = next(training_result.model.parameters()).device
     model = training_result.model
     model.eval()

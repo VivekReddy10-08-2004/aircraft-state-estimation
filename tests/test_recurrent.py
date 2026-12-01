@@ -11,7 +11,9 @@ from aircraft_state_estimation.models import (
     RecurrentTrainingConfig,
     benchmark_recurrent_latency,
     fit_sequence_standardizer,
+    load_recurrent_checkpoint,
     predict_recurrent_model,
+    save_recurrent_checkpoint,
     train_recurrent_model,
 )
 
@@ -147,6 +149,41 @@ def test_gru_can_overfit_one_small_training_batch() -> None:
         ),
     )
 
-    assert training.history.iloc[-1]["training_mse"] < training.history.iloc[0][
-        "training_mse"
-    ]
+    assert (
+        training.history.iloc[-1]["training_mse"]
+        < training.history.iloc[0]["training_mse"]
+    )
+
+
+def test_training_selects_validation_checkpoint_and_round_trips(tmp_path) -> None:
+    dataset = small_dataset()
+    training = train_recurrent_model(
+        dataset,
+        model_type="gru",
+        config=RecurrentTrainingConfig(
+            hidden_size=8,
+            batch_size=12,
+            epochs=4,
+            random_seed=13,
+        ),
+    )
+    path = tmp_path / "gru.pt"
+
+    save_recurrent_checkpoint(
+        training,
+        path,
+        feature_names=dataset.feature_names,
+        target_names=dataset.target_names,
+    )
+    loaded, feature_names, target_names = load_recurrent_checkpoint(path)
+
+    assert 1 <= training.best_epoch <= 4
+    assert training.best_validation_mse == pytest.approx(
+        training.history["validation_mse"].min()
+    )
+    assert loaded.best_epoch == training.best_epoch
+    assert feature_names == dataset.feature_names
+    assert target_names == dataset.target_names
+    original = predict_recurrent_model(dataset, training)
+    restored = predict_recurrent_model(dataset, loaded)
+    pd.testing.assert_frame_equal(original, restored)

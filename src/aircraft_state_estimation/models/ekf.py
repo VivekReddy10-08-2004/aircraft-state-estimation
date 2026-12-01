@@ -7,6 +7,8 @@ from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 
+from aircraft_state_estimation.data.degradation import build_accepted_input_stream
+
 
 @dataclass(frozen=True)
 class EKFConfig:
@@ -96,9 +98,7 @@ class AircraftEKF:
                 self.config.process_vertical_rate_variance_per_s * dt,
             ]
         )
-        self.covariance = (
-            jacobian @ self.covariance @ jacobian.T + process_noise
-        )
+        self.covariance = jacobian @ self.covariance @ jacobian.T + process_noise
         self.timestamp_s = timestamp_s
 
     def update(self, measurement: np.ndarray) -> None:
@@ -173,11 +173,23 @@ def predict_ekf(
     if missing:
         raise ValueError(f"Missing EKF columns: {sorted(missing)}")
 
-    output: list[dict[str, object]] = []
-    for trajectory_id, group in degraded.groupby("trajectory_id", sort=False):
-        truth = group.sort_values("event_time_s", kind="stable")
+    batches: dict[str, list[np.ndarray]] = {
+        "trajectory_id": [],
+        "icao24": [],
+        "partition": [],
+        "observation_time_s": [],
+        "target_time_s": [],
+        "prediction_horizon_s": [],
+        "degradation_scenario_id": [],
+    }
+    for name in state_columns:
+        batches[f"true_{name}"] = []
+        batches[f"predicted_{name}"] = []
+    accepted_frame = build_accepted_input_stream(degraded)
+    for trajectory_id, group in accepted_frame.groupby("trajectory_id", sort=False):
+        truth = group.sort_values("event_time_s", kind="stable").reset_index(drop=True)
         arrivals = (
-            group.loc[~group["is_dropped"]]
+            group.loc[group["is_accepted_input"]]
             .dropna(subset=["arrival_time_s", *state_columns])
             .sort_values(["arrival_time_s", "event_time_s"], kind="stable")
             .reset_index(drop=True)
@@ -185,17 +197,26 @@ def predict_ekf(
         filter_: AircraftEKF | None = None
         arrival_index = 0
         latest_observation_time: float | None = None
+        target_times = truth["event_time_s"].to_numpy(dtype=float)
+        target_states = truth[list(state_columns)].to_numpy(dtype=float)
+        arrival_times = arrivals["arrival_time_s"].to_numpy(dtype=float)
+        arrival_events = arrivals["event_time_s"].to_numpy(dtype=float)
+        arrival_states = arrivals[list(state_columns)].to_numpy(dtype=float)
+        predicted_states = np.empty_like(target_states)
+        observation_times = np.empty(len(truth), dtype=float)
+        valid = np.zeros(len(truth), dtype=bool)
 
-        for target in truth.itertuples(index=False):
-            target_time = float(target.event_time_s)
+        for target_index, target_time in enumerate(target_times):
             while (
                 arrival_index < len(arrivals)
-                and float(arrivals.loc[arrival_index, "arrival_time_s"])
-                <= target_time
+                and arrival_times[arrival_index] <= target_time
             ):
-                observation = arrivals.iloc[arrival_index]
-                arrival_time = float(observation["arrival_time_s"])
-                measurement = _latency_compensated_measurement(observation)
+                arrival_time = arrival_times[arrival_index]
+                event_time = arrival_events[arrival_index]
+                measurement = _latency_compensated_state(
+                    arrival_states[arrival_index],
+                    age_s=arrival_time - event_time,
+                )
                 if filter_ is None:
                     filter_ = AircraftEKF(
                         measurement,
@@ -205,52 +226,50 @@ def predict_ekf(
                 else:
                     filter_.predict_to(arrival_time)
                     filter_.update(measurement)
-                latest_observation_time = float(observation["event_time_s"])
+                latest_observation_time = event_time
                 arrival_index += 1
 
             if filter_ is None or latest_observation_time is None:
                 continue
+            if not np.isfinite(target_states[target_index]).all():
+                continue
             filter_.predict_to(target_time)
-            predicted = filter_.cartesian_state()
-            output.append(
-                {
-                    "trajectory_id": trajectory_id,
-                    "icao24": target.icao24,
-                    "partition": target.partition,
-                    "observation_time_s": latest_observation_time,
-                    "target_time_s": target_time,
-                    "prediction_horizon_s": target_time
-                    - latest_observation_time,
-                    "degradation_scenario_id": target.degradation_scenario_id,
-                    "true_east_m": target.east_m,
-                    "true_north_m": target.north_m,
-                    "true_up_m": target.up_m,
-                    "true_velocity_east_mps": target.velocity_east_mps,
-                    "true_velocity_north_mps": target.velocity_north_mps,
-                    "true_velocity_up_mps": target.velocity_up_mps,
-                    "predicted_east_m": predicted[0],
-                    "predicted_north_m": predicted[1],
-                    "predicted_up_m": predicted[2],
-                    "predicted_velocity_east_mps": predicted[3],
-                    "predicted_velocity_north_mps": predicted[4],
-                    "predicted_velocity_up_mps": predicted[5],
-                }
-            )
-    return pd.DataFrame(output)
+            predicted_states[target_index] = filter_.cartesian_state()
+            observation_times[target_index] = latest_observation_time
+            valid[target_index] = True
+        if not valid.any():
+            continue
+        size = int(valid.sum())
+        batches["trajectory_id"].append(np.repeat(str(trajectory_id), size))
+        batches["icao24"].append(truth["icao24"].to_numpy()[valid])
+        batches["partition"].append(truth["partition"].to_numpy()[valid])
+        batches["observation_time_s"].append(observation_times[valid])
+        batches["target_time_s"].append(target_times[valid])
+        batches["prediction_horizon_s"].append(
+            target_times[valid] - observation_times[valid]
+        )
+        batches["degradation_scenario_id"].append(
+            truth["degradation_scenario_id"].to_numpy()[valid]
+        )
+        for index, name in enumerate(state_columns):
+            batches[f"true_{name}"].append(target_states[valid, index])
+            batches[f"predicted_{name}"].append(predicted_states[valid, index])
+    if not batches["trajectory_id"]:
+        return pd.DataFrame(columns=list(batches))
+    return pd.DataFrame(
+        {name: np.concatenate(values) for name, values in batches.items()}
+    )
 
 
-def _latency_compensated_measurement(row: pd.Series) -> np.ndarray:
-    velocity_east = float(row["velocity_east_mps"])
-    velocity_north = float(row["velocity_north_mps"])
-    velocity_up = float(row["velocity_up_mps"])
+def _latency_compensated_state(state: np.ndarray, *, age_s: float) -> np.ndarray:
+    east, north, up, velocity_east, velocity_north, velocity_up = state
     speed = float(np.hypot(velocity_east, velocity_north))
     heading = float(np.arctan2(velocity_east, velocity_north))
-    age = float(row["arrival_time_s"] - row["event_time_s"])
     return np.array(
         [
-            float(row["east_m"]) + velocity_east * age,
-            float(row["north_m"]) + velocity_north * age,
-            float(row["up_m"]) + velocity_up * age,
+            east + velocity_east * age_s,
+            north + velocity_north * age_s,
+            up + velocity_up * age_s,
             speed,
             heading,
             velocity_up,
