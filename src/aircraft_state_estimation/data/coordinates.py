@@ -76,21 +76,74 @@ def add_local_enu_coordinates(
     dy = df["y_ecef_m"].to_numpy() - df["reference_y_ecef_m"].to_numpy()
     dz = df["z_ecef_m"].to_numpy() - df["reference_z_ecef_m"].to_numpy()
 
-    df["east_m"] = -np.sin(lon0) * dx + np.cos(lon0) * dy
-    df["north_m"] = (
-        -np.sin(lat0) * np.cos(lon0) * dx
-        - np.sin(lat0) * np.sin(lon0) * dy
-        + np.cos(lat0) * dz
-    )
-    df["up_m"] = (
-        np.cos(lat0) * np.cos(lon0) * dx
-        + np.cos(lat0) * np.sin(lon0) * dy
-        + np.sin(lat0) * dz
-    )
+    df["east_m"], df["north_m"], df["up_m"] = _ecef_to_enu(dx, dy, dz, lat0, lon0)
 
-    heading_rad = np.deg2rad(df["heading_deg"].astype(float))
-    df["velocity_east_mps"] = df["ground_speed_mps"] * np.sin(heading_rad)
-    df["velocity_north_mps"] = df["ground_speed_mps"] * np.cos(heading_rad)
-    df["velocity_up_mps"] = df["vertical_rate_mps"]
+    # Heading, speed, and vertical rate describe velocity in the ENU frame at
+    # the aircraft's own position. Rotate it through ECEF into the reference
+    # frame so velocity and position share one frame; otherwise the frames
+    # diverge with distance from the reference (about 1 degree per 111 km).
+    heading_rad = np.deg2rad(pd.to_numeric(df["heading_deg"], errors="coerce"))
+    speed = pd.to_numeric(df["ground_speed_mps"], errors="coerce")
+    point_east = (speed * np.sin(heading_rad)).to_numpy(dtype=float)
+    point_north = (speed * np.cos(heading_rad)).to_numpy(dtype=float)
+    point_up = pd.to_numeric(df["vertical_rate_mps"], errors="coerce").to_numpy(
+        dtype=float
+    )
+    velocity_ecef = _enu_to_ecef(
+        point_east,
+        point_north,
+        point_up,
+        np.deg2rad(latitude.to_numpy(dtype=float)),
+        np.deg2rad(longitude.to_numpy(dtype=float)),
+    )
+    (
+        df["velocity_east_mps"],
+        df["velocity_north_mps"],
+        df["velocity_up_mps"],
+    ) = _ecef_to_enu(*velocity_ecef, lat0, lon0)
     df["coordinate_frame"] = "trajectory_local_enu_wgs84"
     return df
+
+
+def _ecef_to_enu(
+    dx: np.ndarray,
+    dy: np.ndarray,
+    dz: np.ndarray,
+    lat: np.ndarray,
+    lon: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Rotate ECEF vector components into the ENU frame at (lat, lon)."""
+    east = -np.sin(lon) * dx + np.cos(lon) * dy
+    north = (
+        -np.sin(lat) * np.cos(lon) * dx
+        - np.sin(lat) * np.sin(lon) * dy
+        + np.cos(lat) * dz
+    )
+    up = (
+        np.cos(lat) * np.cos(lon) * dx
+        + np.cos(lat) * np.sin(lon) * dy
+        + np.sin(lat) * dz
+    )
+    return east, north, up
+
+
+def _enu_to_ecef(
+    east: np.ndarray,
+    north: np.ndarray,
+    up: np.ndarray,
+    lat: np.ndarray,
+    lon: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Rotate ENU vector components at (lat, lon) into ECEF (transpose)."""
+    dx = (
+        -np.sin(lon) * east
+        - np.sin(lat) * np.cos(lon) * north
+        + np.cos(lat) * np.cos(lon) * up
+    )
+    dy = (
+        np.cos(lon) * east
+        - np.sin(lat) * np.sin(lon) * north
+        + np.cos(lat) * np.sin(lon) * up
+    )
+    dz = np.cos(lat) * north + np.sin(lat) * up
+    return dx, dy, dz

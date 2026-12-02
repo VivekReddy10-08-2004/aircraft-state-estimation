@@ -58,8 +58,10 @@ def test_enu_coordinates_have_local_origin_and_velocity_convention() -> None:
     assert np.allclose(first["east_m"], 0, atol=1e-6)
     assert np.allclose(first["north_m"], 0, atol=1e-6)
     assert np.allclose(first["up_m"], 0, atol=1e-6)
+    # Velocity is expressed in the origin frame, so the 1 m/s climb picks up a
+    # ~1e-4 m/s north component from frame tilt over the 700 m track.
     assert np.allclose(projected["velocity_east_mps"], 0, atol=1e-12)
-    assert np.allclose(projected["velocity_north_mps"], 10)
+    assert np.allclose(projected["velocity_north_mps"], 10, atol=1e-3)
 
 
 def test_aircraft_grouped_splits_prevent_leakage() -> None:
@@ -114,3 +116,58 @@ def test_dead_reckoning_predictions_and_metrics() -> None:
     assert len(predictions) == 21
     assert predictions["horizontal_error_m"].notna().all()
     assert metrics["observation_count"].sum() == 21
+
+
+def test_enu_velocity_shares_the_position_frame_far_from_origin() -> None:
+    from pyproj import Geod
+
+    geod = Geod(ellps="WGS84")
+    step_m = 2_500.0
+    step_s = 10.0
+    count = 121  # 300 km of level flight on a north-east geodesic
+    points = geod.fwd_intermediate(
+        -75.0,
+        40.0,
+        45.0,
+        count,
+        step_m,
+        initial_idx=0,
+        terminus_idx=0,
+        return_back_azimuth=True,
+    )
+    longitudes = np.asarray(points.lons)
+    latitudes = np.asarray(points.lats)
+    headings, _, _ = geod.inv(
+        longitudes[:-1],
+        latitudes[:-1],
+        longitudes[1:],
+        latitudes[1:],
+        return_back_azimuth=True,
+    )
+    headings = np.append(headings, headings[-1])
+    frame = pd.DataFrame(
+        {
+            "trajectory_id": "far",
+            "timestamp_s": np.arange(count) * step_s,
+            "latitude_deg": latitudes,
+            "longitude_deg": longitudes,
+            "baro_altitude_m": 0.0,
+            "ground_speed_mps": step_m / step_s,
+            "heading_deg": np.mod(headings, 360.0),
+            "vertical_rate_mps": 0.0,
+        }
+    )
+
+    projected = add_local_enu_coordinates(frame)
+
+    positions = projected[["east_m", "north_m", "up_m"]].to_numpy()
+    velocities = projected[
+        ["velocity_east_mps", "velocity_north_mps", "velocity_up_mps"]
+    ].to_numpy()
+    # Central differences approximate the velocity at interior points.
+    finite_difference = (positions[2:] - positions[:-2]) / (2 * step_s)
+    assert np.abs(finite_difference - velocities[1:-1]).max() < 0.1
+    # Far from the origin the tangent plane has tilted by about 2.7 degrees,
+    # so level flight must show a clearly negative up-velocity in this frame.
+    assert velocities[-1, 2] < -10.0
+    assert np.allclose(np.linalg.norm(velocities, axis=1), step_m / step_s)
