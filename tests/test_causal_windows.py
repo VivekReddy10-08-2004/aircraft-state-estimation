@@ -45,6 +45,8 @@ def test_causal_windows_never_use_unarrived_observations() -> None:
         windows.metadata["observation_time_s"] + 15 <= windows.metadata["target_time_s"]
     ).all()
     assert windows.metadata["prediction_horizon_s"].eq(20).all()
+    np.testing.assert_allclose(windows.targets, 0)
+    np.testing.assert_allclose(windows.features[:, -1, :3], 0)
 
 
 def test_causal_windows_left_pad_and_expose_missingness() -> None:
@@ -63,6 +65,24 @@ def test_causal_windows_left_pad_and_expose_missingness() -> None:
     assert "simulated_delay_s" in windows.feature_names
 
 
+def test_causal_windows_are_invariant_to_trajectory_origin() -> None:
+    original = projected_track()
+    shifted = original.copy()
+    shifted[["east_m", "north_m", "up_m"]] += [300_000, -200_000, 30_000]
+
+    original_windows = build_causal_sequence_windows(
+        simulate_telemetry_degradation(original),
+        config=CausalWindowConfig(history_steps=3, minimum_observations=2),
+    )
+    shifted_windows = build_causal_sequence_windows(
+        simulate_telemetry_degradation(shifted),
+        config=CausalWindowConfig(history_steps=3, minimum_observations=2),
+    )
+
+    np.testing.assert_allclose(original_windows.features, shifted_windows.features)
+    np.testing.assert_allclose(original_windows.targets, shifted_windows.targets)
+
+
 def test_dropped_observations_are_not_sequence_inputs() -> None:
     degraded = simulate_telemetry_degradation(
         projected_track(),
@@ -75,6 +95,8 @@ def test_dropped_observations_are_not_sequence_inputs() -> None:
 
     assert windows.features.shape == (0, 3, 9)
     assert windows.targets.shape == (0, 6)
+    assert "partition" in windows.metadata
+    assert "baseline_east_m" in windows.metadata
 
 
 def test_dropped_observation_can_remain_a_window_target() -> None:

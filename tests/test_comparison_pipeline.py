@@ -1,14 +1,17 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import pytest
 import torch
 
 from aircraft_state_estimation.comparison_pipeline import (
     ComparisonConfig,
+    load_comparison_config,
     run_comparison,
 )
 from aircraft_state_estimation.data import (
@@ -19,6 +22,19 @@ from aircraft_state_estimation.data import (
 from aircraft_state_estimation.models import RecurrentTrainingConfig
 
 torch.set_num_threads(1)
+
+
+def test_pilot_config_is_training_ready() -> None:
+    config = load_comparison_config(
+        Path(__file__).parents[1] / "configs/comparison-pilot2-1hz.yaml"
+    )
+
+    assert config.evaluation_partition == "validation"
+    assert config.dataset_role == "development_only"
+    assert config.recurrent.batch_size == 256
+    assert config.recurrent.epochs >= 20
+    assert config.training_windows_per_scenario >= 50_000
+    assert config.trajectory.maximum_implied_vertical_speed_mps == 100
 
 
 def write_ingestion_output(path: Path) -> None:
@@ -84,11 +100,16 @@ def test_comparison_runner_smoke_test(tmp_path: Path) -> None:
         evaluation_seed_base=200,
         training_windows_per_scenario=2,
         validation_windows_per_scenario=1,
+        evaluation_partition="validation",
+        dataset_role="development_only",
     )
 
     report = run_comparison(config)
 
     assert report["evaluation_target_count"] > 0
+    assert report["evaluation_partition"] == "validation"
+    assert report["dataset_role"] == "development_only"
+    assert report["peak_memory_bytes"] > 0
     assert len(report["scenarios"]) == 1
     assert set(report["scenarios"][0]["models"]) == {
         "dead_reckoning",
@@ -102,3 +123,17 @@ def test_comparison_runner_smoke_test(tmp_path: Path) -> None:
     schedule_manifests = list(output.glob("schedules/**/schedule-manifest.json"))
     assert len(schedule_manifests) == 2
     assert np.isfinite(report["training"]["gru"]["best_validation_mse"])
+    scenario = report["scenarios"][0]
+    assert scenario["common_scoring_target_count"] > 0
+    assert {
+        details["scoring_target_count"] for details in scenario["models"].values()
+    } == {scenario["common_scoring_target_count"]}
+
+    with pytest.raises(ValueError, match="cannot evaluate the test partition"):
+        run_comparison(
+            replace(
+                config,
+                output_dir=tmp_path / "forbidden-test-evaluation",
+                evaluation_partition="test",
+            )
+        )

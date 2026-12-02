@@ -11,6 +11,7 @@ from aircraft_state_estimation.data import (
 def frame(
     timestamps: list[float],
     position_times: list[float | None],
+    altitudes: list[float] | None = None,
 ) -> pd.DataFrame:
     return pd.DataFrame(
         {
@@ -19,6 +20,7 @@ def frame(
             "last_position_update_s": position_times,
             "latitude_deg": [40.0 + index * 0.0001 for index in range(len(timestamps))],
             "longitude_deg": [-73.0] * len(timestamps),
+            "baro_altitude_m": altitudes or [1000.0] * len(timestamps),
         }
     )
 
@@ -83,3 +85,16 @@ def test_final_segmentation_uses_event_time_gaps() -> None:
     assert observations["trajectory_id"].nunique() == 2
     assert summary["point_count"].tolist() == [2, 1]
     assert summary["is_short"].tolist() == [False, True]
+
+
+def test_altitude_spike_starts_a_new_trajectory() -> None:
+    source = frame([0, 1, 2], [0, 1, 2], [1000, 1001, 5000])
+
+    observations, summary, _ = construct_position_observations(
+        source,
+        config=TrajectoryConfig(minimum_points=1),
+    )
+
+    assert observations["trajectory_id"].nunique() == 2
+    assert observations["preliminary_break_altitude_jump"].sum() == 1
+    assert summary["point_count"].tolist() == [2, 1]

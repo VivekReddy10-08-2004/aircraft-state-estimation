@@ -164,8 +164,10 @@ def build_causal_sequence_windows(
     maximum_windows_per_partition: dict[str, int] | None = None,
     random_seed: int = 42,
 ) -> WindowDataset:
-    """Build causal windows in one pass over arrivals for each trajectory."""
+    """Build relative-state windows with dead-reckoning correction targets."""
     config = config or CausalWindowConfig()
+    if state_columns != CAUSAL_STATE_FEATURES or target_columns != DEFAULT_TARGETS:
+        raise ValueError("Causal windows require the shared six-state ordering")
     required = {
         "trajectory_id",
         "icao24",
@@ -183,6 +185,17 @@ def build_causal_sequence_windows(
         raise ValueError(f"Missing causal-window columns: {sorted(missing)}")
 
     feature_names = (*state_columns, *CAUSAL_CONTEXT_FEATURES)
+    metadata_columns = (
+        "trajectory_id",
+        "icao24",
+        "partition",
+        "observation_time_s",
+        "target_time_s",
+        "prediction_horizon_s",
+        "degradation_scenario_id",
+        "target_is_dropped",
+        *(f"baseline_{name}" for name in target_columns),
+    )
     limits = maximum_windows_per_partition
     if limits is not None:
         if not limits or any(
@@ -268,9 +281,10 @@ def build_causal_sequence_windows(
                 feature_values[slot, :, -1] = 1.0
             selected = np.fromiter(available, dtype=np.int64)
             start = config.history_steps - len(selected)
-            feature_values[slot, start:, : len(state_columns)] = retained_states[
-                selected
-            ]
+            selected_states = retained_states[selected].copy()
+            latest_state = selected_states[-1].copy()
+            selected_states[:, :3] -= latest_state[:3]
+            feature_values[slot, start:, : len(state_columns)] = selected_states
             feature_values[slot, start:, len(state_columns)] = (
                 target_time - retained_event_times[selected]
             )
@@ -279,18 +293,27 @@ def build_causal_sequence_windows(
             ]
             feature_values[slot, start:, len(state_columns) + 2] = 0.0
 
-            target_values[slot] = target_state
             latest_event_time = float(retained_event_times[selected[-1]])
+            horizon = target_time - latest_event_time
+            baseline_state = latest_state.copy()
+            baseline_state[:3] += latest_state[3:] * horizon
+            target_values[slot] = target_state - baseline_state
             metadata_row = {
                 "trajectory_id": trajectory_id,
                 "icao24": target.icao24,
                 "partition": target.partition,
                 "observation_time_s": latest_event_time,
                 "target_time_s": target_time,
-                "prediction_horizon_s": target_time - latest_event_time,
+                "prediction_horizon_s": horizon,
                 "degradation_scenario_id": target.degradation_scenario_id,
                 "target_is_dropped": bool(target.is_dropped),
             }
+            metadata_row.update(
+                {
+                    f"baseline_{name}": float(baseline_state[index])
+                    for index, name in enumerate(target_columns)
+                }
+            )
             if limits is None:
                 metadata.append(metadata_row)
                 window_index += 1
@@ -311,7 +334,7 @@ def build_causal_sequence_windows(
     return WindowDataset(
         features=feature_values[:window_index],
         targets=target_values[:window_index],
-        metadata=pd.DataFrame(metadata),
+        metadata=pd.DataFrame(metadata, columns=metadata_columns),
         feature_names=feature_names,
         target_names=target_columns,
     )

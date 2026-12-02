@@ -39,7 +39,11 @@ degraded = simulate_telemetry_degradation(
 `build_causal_sequence_windows()` constructs each sequence using only retained
 observations that have arrived by its target time. Windows are left-padded and
 contain explicit telemetry-age, simulated-delay, and missingness features.
-Targets remain the real state at the evaluation time.
+Position inputs are translated so the latest accepted position is the origin;
+velocity inputs stay in the trajectory-local ENU frame. The target is the
+six-state correction to constant-velocity dead reckoning from that latest
+observation. Prediction adds the learned correction back to the stored
+dead-reckoning baseline before emitting the shared absolute-state contract.
 
 ```python
 from aircraft_state_estimation.data import (

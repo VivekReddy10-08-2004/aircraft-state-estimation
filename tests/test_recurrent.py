@@ -70,6 +70,8 @@ def small_dataset() -> WindowDataset:
             "degradation_scenario_id": ["scenario"] * 16,
         }
     )
+    for name in TARGET_NAMES:
+        metadata[f"baseline_{name}"] = 0.0
     return WindowDataset(
         features=features,
         targets=targets,
@@ -123,10 +125,15 @@ def test_training_and_prediction_emit_shared_contract(model_type: str) -> None:
     )
 
     predictions = predict_recurrent_model(dataset, training)
+    empty_predictions = predict_recurrent_model(
+        dataset, training, partition="unavailable"
+    )
     latency = benchmark_recurrent_latency(dataset, training, sample_size=2)
 
     assert len(training.history) == 5
     assert len(predictions) == 2
+    assert empty_predictions.empty
+    assert {"trajectory_id", "target_time_s"} <= set(empty_predictions.columns)
     assert predictions["model"].eq(model_type).all()
     for name in TARGET_NAMES:
         assert f"true_{name}" in predictions

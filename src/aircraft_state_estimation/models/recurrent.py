@@ -386,7 +386,12 @@ def predict_recurrent_model(
         )
     selected = dataset.metadata["partition"].eq(partition).to_numpy()
     if not selected.any():
-        return pd.DataFrame()
+        result = dataset.metadata.iloc[:0].copy()
+        for name in SHARED_TARGET_NAMES:
+            result[f"true_{name}"] = pd.Series(dtype=float)
+            result[f"predicted_{name}"] = pd.Series(dtype=float)
+        result["model"] = pd.Series(dtype="string")
+        return result
     features = training_result.standardizer.transform_features(
         dataset.features[selected]
     )
@@ -401,11 +406,19 @@ def predict_recurrent_model(
             normalized_predictions.append(
                 training_result.model(batch.to(device)).cpu().numpy()
             )
-    predicted = training_result.standardizer.inverse_targets(
+    predicted_correction = training_result.standardizer.inverse_targets(
         np.concatenate(normalized_predictions)
     )
-    truth = dataset.targets[selected]
     result = dataset.metadata.loc[selected].reset_index(drop=True).copy()
+    baseline_columns = [f"baseline_{name}" for name in SHARED_TARGET_NAMES]
+    missing_baseline = set(baseline_columns) - set(result.columns)
+    if missing_baseline:
+        raise ValueError(
+            f"Missing recurrent baseline columns: {sorted(missing_baseline)}"
+        )
+    baseline = result[baseline_columns].to_numpy(dtype=np.float32)
+    truth = dataset.targets[selected] + baseline
+    predicted = predicted_correction + baseline
     for index, name in enumerate(SHARED_TARGET_NAMES):
         result[f"true_{name}"] = truth[:, index]
         result[f"predicted_{name}"] = predicted[:, index]

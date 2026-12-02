@@ -4,6 +4,7 @@ output_dir: artifacts/comparison/pilot2-2023-01-16T18-northeast
 trajectory:
   maximum_gap_s: 120.0
   maximum_implied_speed_mps: 450.0
+  maximum_implied_vertical_speed_mps: 100.0
   minimum_points: 6
   boundary_tolerance_s: 10.0
 
@@ -22,8 +23,8 @@ recurrent:
   num_layers: 1
   dropout: 0.0
   learning_rate: 0.001
-  batch_size: 1024
-  epochs: 3
+  batch_size: 256
+  epochs: 25
   random_seed: 42
   device: auto
 
@@ -34,5 +35,9 @@ scenarios:
   evaluation_seed_base: 20000
 
 mixture:
-  training_windows_per_scenario: 5000
-  validation_windows_per_scenario: 1000
+  training_windows_per_scenario: 50000
+  validation_windows_per_scenario: 10000
+
+evaluation:
+  partition: validation
+  dataset_role: development_only

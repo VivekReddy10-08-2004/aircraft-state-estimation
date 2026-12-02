@@ -6,7 +6,12 @@ from dataclasses import asdict, dataclass
 
 import pandas as pd
 
-from .trajectories import TrajectoryConfig, _haversine_m, construct_trajectories
+from .trajectories import (
+    TrajectoryConfig,
+    _haversine_m,
+    _preferred_altitude_m,
+    construct_trajectories,
+)
 
 
 @dataclass(frozen=True)
@@ -59,8 +64,10 @@ def construct_position_observations(
             "delta_time_s": "preliminary_delta_time_s",
             "step_distance_m": "preliminary_step_distance_m",
             "implied_ground_speed_mps": "preliminary_implied_ground_speed_mps",
+            "implied_vertical_speed_mps": "preliminary_implied_vertical_speed_mps",
             "segment_break_time_gap": "preliminary_break_time_gap",
             "segment_break_position_jump": "preliminary_break_position_jump",
+            "segment_break_altitude_jump": "preliminary_break_altitude_jump",
             "segment_break_nonpositive_time": "preliminary_break_nonpositive_time",
             "point_count": "preliminary_point_count",
             "is_short": "preliminary_is_short",
@@ -133,6 +140,7 @@ def _construct_final_trajectories(
             "delta_time_s",
             "step_distance_m",
             "implied_ground_speed_mps",
+            "implied_vertical_speed_mps",
             "trajectory_number",
             "trajectory_id",
             "sequence_index",
@@ -179,6 +187,13 @@ def _construct_final_trajectories(
     df["implied_ground_speed_mps"] = (
         df["step_distance_m"] / df["delta_time_s"].where(positive_time)
     ).astype("Float64")
+    altitude = _preferred_altitude_m(df)
+    previous_altitude = altitude.groupby(
+        df["preliminary_trajectory_id"], sort=False
+    ).shift()
+    df["implied_vertical_speed_mps"] = (
+        (altitude - previous_altitude).abs() / df["delta_time_s"].where(positive_time)
+    ).astype("Float64")
 
     first = grouped.cumcount().eq(0)
     nonpositive_time = df["delta_time_s"].le(0).fillna(False)
@@ -188,10 +203,16 @@ def _construct_final_trajectories(
         .gt(config.maximum_implied_speed_mps)
         .fillna(False)
     )
+    altitude_jump = (
+        df["implied_vertical_speed_mps"]
+        .gt(config.maximum_implied_vertical_speed_mps)
+        .fillna(False)
+    )
     df["segment_break_time_gap"] = time_gap
     df["segment_break_position_jump"] = position_jump
+    df["segment_break_altitude_jump"] = altitude_jump
     df["segment_break_nonpositive_time"] = nonpositive_time
-    new_segment = first | nonpositive_time | time_gap | position_jump
+    new_segment = first | nonpositive_time | time_gap | position_jump | altitude_jump
     final_number = (
         new_segment.groupby(df["preliminary_trajectory_id"], sort=False).cumsum() - 1
     )

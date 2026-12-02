@@ -12,8 +12,26 @@ import pandas as pd
 class TrajectoryConfig:
     maximum_gap_s: float = 120.0
     maximum_implied_speed_mps: float = 450.0
+    maximum_implied_vertical_speed_mps: float = 100.0
     minimum_points: int = 6
     boundary_tolerance_s: float = 10.0
+
+    def __post_init__(self) -> None:
+        positive = (
+            self.maximum_gap_s,
+            self.maximum_implied_speed_mps,
+            self.maximum_implied_vertical_speed_mps,
+        )
+        if any(not np.isfinite(value) or value <= 0 for value in positive):
+            raise ValueError("Trajectory limits must be finite and positive")
+        if (
+            isinstance(self.minimum_points, bool)
+            or not isinstance(self.minimum_points, int)
+            or self.minimum_points <= 0
+        ):
+            raise ValueError("minimum_points must be a positive integer")
+        if not np.isfinite(self.boundary_tolerance_s) or self.boundary_tolerance_s < 0:
+            raise ValueError("boundary_tolerance_s must be finite and nonnegative")
 
 
 def construct_trajectories(
@@ -48,6 +66,11 @@ def construct_trajectories(
     df["implied_ground_speed_mps"] = (
         df["step_distance_m"] / df["delta_time_s"].where(positive_time)
     ).astype("Float64")
+    altitude = _preferred_altitude_m(df)
+    previous_altitude = altitude.groupby(df["icao24"], sort=False, dropna=False).shift()
+    df["implied_vertical_speed_mps"] = (
+        (altitude - previous_altitude).abs() / df["delta_time_s"].where(positive_time)
+    ).astype("Float64")
 
     first_for_aircraft = grouped.cumcount().eq(0)
     invalid_time_order = df["delta_time_s"].le(0).fillna(False)
@@ -57,10 +80,22 @@ def construct_trajectories(
         .gt(config.maximum_implied_speed_mps)
         .fillna(False)
     )
+    altitude_jump = (
+        df["implied_vertical_speed_mps"]
+        .gt(config.maximum_implied_vertical_speed_mps)
+        .fillna(False)
+    )
     df["segment_break_time_gap"] = excessive_gap
     df["segment_break_position_jump"] = position_jump
+    df["segment_break_altitude_jump"] = altitude_jump
     df["segment_break_nonpositive_time"] = invalid_time_order
-    new_segment = first_for_aircraft | excessive_gap | position_jump | invalid_time_order
+    new_segment = (
+        first_for_aircraft
+        | excessive_gap
+        | position_jump
+        | altitude_jump
+        | invalid_time_order
+    )
     segment_number = new_segment.groupby(df["icao24"], dropna=False).cumsum() - 1
     df["trajectory_number"] = segment_number.astype("Int64")
     df["trajectory_id"] = (
@@ -99,6 +134,21 @@ def construct_trajectories(
     ]
     df = df.join(metadata, on="trajectory_id")
     return df.reset_index(drop=True), summary
+
+
+def _preferred_altitude_m(frame: pd.DataFrame) -> pd.Series:
+    if "model_altitude_m" in frame:
+        return pd.to_numeric(frame["model_altitude_m"], errors="coerce")
+    if "baro_altitude_m" in frame:
+        altitude = pd.to_numeric(frame["baro_altitude_m"], errors="coerce")
+        if "geo_altitude_m" in frame:
+            return altitude.combine_first(
+                pd.to_numeric(frame["geo_altitude_m"], errors="coerce")
+            )
+        return altitude
+    if "geo_altitude_m" in frame:
+        return pd.to_numeric(frame["geo_altitude_m"], errors="coerce")
+    return pd.Series(np.nan, index=frame.index, dtype=float)
 
 
 def _haversine_m(

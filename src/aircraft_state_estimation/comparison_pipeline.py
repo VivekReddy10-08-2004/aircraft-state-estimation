@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import resource
 import shutil
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
@@ -62,6 +63,8 @@ class ComparisonConfig:
     evaluation_seed_base: int
     training_windows_per_scenario: int
     validation_windows_per_scenario: int
+    evaluation_partition: str
+    dataset_role: str
 
 
 def load_comparison_config(path: Path) -> ComparisonConfig:
@@ -78,6 +81,7 @@ def load_comparison_config(path: Path) -> ComparisonConfig:
         "recurrent",
         "scenarios",
         "mixture",
+        "evaluation",
     }
     _reject_unknown(raw, allowed, "root")
     trajectory = _load_dataclass(raw, "trajectory", TrajectoryConfig)
@@ -122,6 +126,14 @@ def load_comparison_config(path: Path) -> ComparisonConfig:
         mixture.get("validation_windows_per_scenario"),
         "validation_windows_per_scenario",
     )
+    evaluation = _mapping(raw.get("evaluation", {}), "evaluation")
+    _reject_unknown(evaluation, {"partition", "dataset_role"}, "evaluation")
+    evaluation_partition = str(evaluation.get("partition", "validation"))
+    if evaluation_partition not in {"train", "validation"}:
+        raise ValueError("Phase A evaluation partition must be train or validation")
+    dataset_role = str(evaluation.get("dataset_role", "development_only"))
+    if dataset_role != "development_only":
+        raise ValueError("Phase A input must be declared development_only")
     return ComparisonConfig(
         ingestion_output=Path(raw["ingestion_output"]),
         output_dir=Path(raw["output_dir"]),
@@ -135,6 +147,8 @@ def load_comparison_config(path: Path) -> ComparisonConfig:
         evaluation_seed_base=int(scenarios.get("evaluation_seed_base", 20_000)),
         training_windows_per_scenario=training_count,
         validation_windows_per_scenario=validation_count,
+        evaluation_partition=evaluation_partition,
+        dataset_role=dataset_role,
     )
 
 
@@ -142,6 +156,10 @@ def run_comparison(
     config: ComparisonConfig, *, overwrite: bool = False
 ) -> dict[str, Any]:
     """Run the Phase A comparison and return its auditable report."""
+    if config.evaluation_partition not in {"train", "validation"}:
+        raise ValueError("Phase A cannot evaluate the test partition")
+    if config.dataset_role != "development_only":
+        raise ValueError("Phase A input must be declared development_only")
     if config.output_dir.exists():
         if not overwrite:
             raise FileExistsError(
@@ -216,7 +234,13 @@ def run_comparison(
             "checkpoint": str(checkpoint.relative_to(config.output_dir)),
         }
 
-    evaluation = projected.loc[projected["partition"].eq("test")].copy()
+    evaluation = projected.loc[
+        projected["partition"].eq(config.evaluation_partition)
+    ].copy()
+    if evaluation.empty:
+        raise ValueError(
+            f"Evaluation partition {config.evaluation_partition!r} contains no rows"
+        )
     input_identity = degradation_input_identity(evaluation)
     target_columns = [
         "east_m",
@@ -274,11 +298,14 @@ def run_comparison(
         "training_trajectory_pool": training_pool_report,
         "training": training_report,
         "evaluation_target_count": evaluation_target_count,
+        "evaluation_partition": config.evaluation_partition,
+        "dataset_role": config.dataset_role,
         "complete_evaluation_target_count": complete_evaluation_target_count,
         "evaluation_target_key_sha256": target_key_digest,
         "scenarios": scenario_reports,
         "configuration": _config_to_dict(config),
         "elapsed_s": perf_counter() - started,
+        "peak_memory_bytes": _peak_memory_bytes(),
     }
     (config.output_dir / "run-report.json").write_text(
         json.dumps(report, indent=2, sort_keys=True, default=_json_default) + "\n"
@@ -426,11 +453,14 @@ def _evaluate_scenario(
     producers = {
         "dead_reckoning": lambda: predict_causal_dead_reckoning(accepted),
         "ekf": lambda: predict_ekf(accepted),
-        "gru": lambda: predict_recurrent_model(windows, models["gru"]),
-        "lstm": lambda: predict_recurrent_model(windows, models["lstm"]),
+        "gru": lambda: predict_recurrent_model(
+            windows, models["gru"], partition=config.evaluation_partition
+        ),
+        "lstm": lambda: predict_recurrent_model(
+            windows, models["lstm"], partition=config.evaluation_partition
+        ),
     }
-    model_reports: dict[str, Any] = {}
-    metrics: list[pd.DataFrame] = []
+    prediction_results: dict[str, tuple[pd.DataFrame, float]] = {}
     for model_name, producer in producers.items():
         started = perf_counter()
         predictions = producer()
@@ -442,25 +472,41 @@ def _evaluate_scenario(
         output = config.output_dir / "evaluation" / scenario_id / model_name
         output.mkdir(parents=True, exist_ok=True)
         predictions.to_parquet(output / "predictions.parquet", index=False)
+        prediction_results[model_name] = (predictions, elapsed)
+
+    common_keys = _common_prediction_keys(
+        [predictions for predictions, _ in prediction_results.values()]
+    )
+    common_target_count = len(common_keys)
+    model_reports: dict[str, Any] = {}
+    metrics: list[pd.DataFrame] = []
+    for model_name, (predictions, elapsed) in prediction_results.items():
         coverage = (
             len(predictions) / evaluation_target_count
             if evaluation_target_count
             else 0.0
         )
-        if predictions.empty:
+        scored = predictions.merge(
+            common_keys,
+            on=["trajectory_id", "target_time_s"],
+            how="inner",
+            validate="one_to_one",
+        )
+        if scored.empty:
             model_metrics = pd.DataFrame(
                 [
                     {
                         "model": model_name,
                         "degradation_scenario_id": scenario_id,
                         "coverage": coverage,
-                        "prediction_count": 0,
+                        "prediction_count": len(predictions),
+                        "scoring_target_count": 0,
                     }
                 ]
             )
         else:
             model_metrics = summarize_errors(
-                predictions,
+                scored,
                 group_columns=(
                     "model",
                     "degradation_scenario_id",
@@ -469,11 +515,14 @@ def _evaluate_scenario(
             )
             model_metrics["coverage"] = coverage
             model_metrics["prediction_count"] = len(predictions)
+            model_metrics["scoring_target_count"] = common_target_count
+        output = config.output_dir / "evaluation" / scenario_id / model_name
         model_metrics.to_csv(output / "metrics.csv", index=False)
         metrics.append(model_metrics)
         model_reports[model_name] = {
             "prediction_count": len(predictions),
             "coverage": coverage,
+            "scoring_target_count": common_target_count,
             "elapsed_s": elapsed,
             "latency_scope": "end_to_end_batch_prediction",
             "amortized_execution_us_per_prediction": (
@@ -489,10 +538,28 @@ def _evaluate_scenario(
             "skipped_late_observations": skipped_late,
             "window_count": len(windows.metadata),
             "window_build_elapsed_s": windows_elapsed,
+            "common_scoring_target_count": common_target_count,
             "models": model_reports,
         },
         metrics,
     )
+
+
+def _common_prediction_keys(predictions: list[pd.DataFrame]) -> pd.DataFrame:
+    key_columns = ["trajectory_id", "target_time_s"]
+    common: pd.DataFrame | None = None
+    for frame in predictions:
+        if frame.empty:
+            return pd.DataFrame(columns=key_columns)
+        keys = frame[key_columns]
+        if keys.duplicated().any():
+            raise ValueError("Estimator emitted duplicate evaluation targets")
+        common = (
+            keys.copy()
+            if common is None
+            else common.merge(keys, on=key_columns, how="inner", validate="one_to_one")
+        )
+    return common if common is not None else pd.DataFrame(columns=key_columns)
 
 
 def _concatenate_window_datasets(datasets: list[WindowDataset]) -> WindowDataset:
@@ -626,7 +693,13 @@ def _config_to_dict(config: ComparisonConfig) -> dict[str, Any]:
         "evaluation_seed_base": config.evaluation_seed_base,
         "training_windows_per_scenario": config.training_windows_per_scenario,
         "validation_windows_per_scenario": config.validation_windows_per_scenario,
+        "evaluation_partition": config.evaluation_partition,
+        "dataset_role": config.dataset_role,
     }
+
+
+def _peak_memory_bytes() -> int:
+    return int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024)
 
 
 def _load_dataclass(raw: dict[str, Any], key: str, cls: type[Any]) -> Any:
