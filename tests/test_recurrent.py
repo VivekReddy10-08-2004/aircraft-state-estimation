@@ -194,3 +194,30 @@ def test_training_selects_validation_checkpoint_and_round_trips(tmp_path) -> Non
     original = predict_recurrent_model(dataset, training)
     restored = predict_recurrent_model(dataset, loaded)
     pd.testing.assert_frame_equal(original, restored)
+
+
+def test_early_stopping_ends_patience_epochs_after_best() -> None:
+    patience = 2
+    epochs = 40
+    result = train_recurrent_model(
+        small_dataset(),
+        model_type="gru",
+        config=RecurrentTrainingConfig(
+            hidden_size=4,
+            learning_rate=0.05,
+            batch_size=4,
+            epochs=epochs,
+            early_stopping_patience=patience,
+        ),
+    )
+
+    # Training stops exactly `patience` epochs after the best checkpoint,
+    # unless the epoch limit comes first.
+    assert len(result.history) == min(epochs, result.best_epoch + patience)
+    assert result.best_validation_mse == result.history["validation_mse"].min()
+
+
+def test_early_stopping_patience_must_be_positive_integer() -> None:
+    for patience in (0, -1, True, 1.5):
+        with pytest.raises(ValueError, match="early_stopping_patience"):
+            RecurrentTrainingConfig(early_stopping_patience=patience)  # type: ignore[arg-type]

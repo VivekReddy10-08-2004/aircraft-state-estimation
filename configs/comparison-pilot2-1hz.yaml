@@ -25,6 +25,7 @@ recurrent:
   learning_rate: 0.001
   batch_size: 256
   epochs: 25
+  early_stopping_patience: 5
   random_seed: 42
   device: auto
 
@@ -41,3 +42,8 @@ mixture:
 evaluation:
   partition: validation
   dataset_role: development_only
+
+# Scenario workers for CPU stages (schedules, windows, dead reckoning, EKF).
+# Results are identical for any value; each worker needs about 1.5 GiB.
+parallel:
+  workers: 6

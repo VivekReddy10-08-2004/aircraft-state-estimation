@@ -36,6 +36,7 @@ class RecurrentTrainingConfig:
     epochs: int = 20
     random_seed: int = 42
     device: str = "cpu"
+    early_stopping_patience: int | None = None
 
     def __post_init__(self) -> None:
         if self.hidden_size <= 0 or self.num_layers <= 0:
@@ -44,6 +45,11 @@ class RecurrentTrainingConfig:
             raise ValueError("dropout must be in [0, 1)")
         if self.learning_rate <= 0 or self.batch_size <= 0 or self.epochs <= 0:
             raise ValueError("learning_rate, batch_size, and epochs must be positive")
+        patience = self.early_stopping_patience
+        if patience is not None and (
+            isinstance(patience, bool) or not isinstance(patience, int) or patience <= 0
+        ):
+            raise ValueError("early_stopping_patience must be a positive integer")
 
 
 @dataclass(frozen=True)
@@ -113,22 +119,6 @@ class RecurrentTrainingResult:
     config: RecurrentTrainingConfig
     best_epoch: int
     best_validation_mse: float
-
-
-class _ArraySequenceDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
-    def __init__(
-        self,
-        features: np.ndarray,
-        targets: np.ndarray,
-    ) -> None:
-        self.features = torch.from_numpy(features.astype(np.float32, copy=False))
-        self.targets = torch.from_numpy(targets.astype(np.float32, copy=False))
-
-    def __len__(self) -> int:
-        return len(self.features)
-
-    def __getitem__(self, index: int) -> tuple[torch.Tensor, torch.Tensor]:
-        return self.features[index], self.targets[index]
 
 
 class _ArrayFeatureDataset(Dataset[torch.Tensor]):
@@ -202,25 +192,24 @@ def train_recurrent_model(
     validation = dataset.metadata["partition"].eq("validation").to_numpy()
     if not validation.any():
         raise ValueError("No windows found for partition 'validation'")
-    features = standardizer.transform_features(dataset.features[training])
-    targets = standardizer.transform_targets(dataset.targets[training])
-    training_data = _ArraySequenceDataset(features, targets)
+    # Keep both partitions resident on the training device and slice batches
+    # there. A per-window DataLoader leaves a GPU idle waiting on Python.
+    training_features = _device_tensor(
+        standardizer.transform_features(dataset.features[training]), device
+    )
+    training_targets = _device_tensor(
+        standardizer.transform_targets(dataset.targets[training]), device
+    )
+    validation_features = _device_tensor(
+        standardizer.transform_features(dataset.features[validation]), device
+    )
+    validation_targets = _device_tensor(
+        standardizer.transform_targets(dataset.targets[validation]), device
+    )
     generator = torch.Generator().manual_seed(config.random_seed)
-    loader = DataLoader(
-        training_data,
-        batch_size=config.batch_size,
-        shuffle=True,
-        generator=generator,
-    )
-    validation_data = _ArraySequenceDataset(
-        standardizer.transform_features(dataset.features[validation]),
-        standardizer.transform_targets(dataset.targets[validation]),
-    )
-    validation_loader = DataLoader(
-        validation_data,
-        batch_size=config.batch_size,
-        shuffle=False,
-    )
+    training_count = len(training_features)
+    validation_count = len(validation_features)
+    validation_batch_size = max(config.batch_size, 8192)
     model = RecurrentStateEstimator(
         model_type=model_type,
         input_size=dataset.features.shape[-1],
@@ -229,55 +218,63 @@ def train_recurrent_model(
         num_layers=config.num_layers,
         dropout=config.dropout,
     ).to(device)
-    optimizer = torch.optim.Adam(model.parameters(), lr=config.learning_rate)
+    optimizer = torch.optim.Adam(
+        model.parameters(),
+        lr=config.learning_rate,
+        fused=device.type == "cuda",
+    )
     loss_function = nn.MSELoss()
     history: list[dict[str, float | int]] = []
     best_validation_mse = float("inf")
     best_epoch = 0
     best_state: dict[str, torch.Tensor] | None = None
 
+    epochs_without_improvement = 0
     for epoch in range(config.epochs):
         model.train()
-        total_loss = 0.0
-        sample_count = 0
-        for batch_features, batch_targets in loader:
-            batch_features = batch_features.to(device)
-            batch_targets = batch_targets.to(device)
+        order = torch.randperm(training_count, generator=generator).to(device)
+        total_loss = torch.zeros((), device=device)
+        for start in range(0, training_count, config.batch_size):
+            indices = order[start : start + config.batch_size]
+            batch_features = training_features.index_select(0, indices)
+            batch_targets = training_targets.index_select(0, indices)
             optimizer.zero_grad(set_to_none=True)
             predictions = model(batch_features)
             loss = loss_function(predictions, batch_targets)
             loss.backward()
             optimizer.step()
-            batch_size = len(batch_features)
-            total_loss += float(loss.detach()) * batch_size
-            sample_count += batch_size
+            total_loss += loss.detach() * len(indices)
         model.eval()
-        validation_loss = 0.0
-        validation_count = 0
+        validation_loss = torch.zeros((), device=device)
         with torch.no_grad():
-            for batch_features, batch_targets in validation_loader:
-                batch_features = batch_features.to(device)
-                batch_targets = batch_targets.to(device)
+            for start in range(0, validation_count, validation_batch_size):
+                stop = start + validation_batch_size
+                batch_features = validation_features[start:stop]
+                batch_targets = validation_targets[start:stop]
                 predictions = model(batch_features)
                 loss = loss_function(predictions, batch_targets)
-                batch_size = len(batch_features)
-                validation_loss += float(loss.detach()) * batch_size
-                validation_count += batch_size
-        validation_mse = validation_loss / validation_count
+                validation_loss += loss.detach() * len(batch_features)
+        validation_mse = float(validation_loss) / validation_count
         history.append(
             {
                 "epoch": epoch + 1,
-                "training_mse": total_loss / sample_count,
+                "training_mse": float(total_loss) / training_count,
                 "validation_mse": validation_mse,
             }
         )
         if validation_mse < best_validation_mse:
             best_validation_mse = validation_mse
             best_epoch = epoch + 1
+            epochs_without_improvement = 0
             best_state = {
                 name: value.detach().cpu().clone()
                 for name, value in model.state_dict().items()
             }
+        else:
+            epochs_without_improvement += 1
+            patience = config.early_stopping_patience
+            if patience is not None and epochs_without_improvement >= patience:
+                break
 
     if best_state is None:
         raise RuntimeError("Recurrent training did not produce a checkpoint")
@@ -292,6 +289,10 @@ def train_recurrent_model(
         best_epoch=best_epoch,
         best_validation_mse=best_validation_mse,
     )
+
+
+def _device_tensor(values: np.ndarray, device: torch.device) -> torch.Tensor:
+    return torch.from_numpy(np.ascontiguousarray(values, dtype=np.float32)).to(device)
 
 
 def save_recurrent_checkpoint(

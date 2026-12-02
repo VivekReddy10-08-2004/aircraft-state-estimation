@@ -4,12 +4,18 @@ from __future__ import annotations
 
 import argparse
 import json
+import multiprocessing
 import resource
 import shutil
+from collections import deque
+from collections.abc import Callable, Iterator
+from concurrent.futures import Future, ProcessPoolExecutor
 from dataclasses import asdict, dataclass, fields
+from functools import partial
+from itertools import islice
 from pathlib import Path
 from time import perf_counter
-from typing import Any
+from typing import Any, TypeVar
 
 import numpy as np
 import pandas as pd
@@ -48,6 +54,9 @@ from aircraft_state_estimation.models import (
     train_recurrent_model,
 )
 
+_Task = TypeVar("_Task")
+_Result = TypeVar("_Result")
+
 
 @dataclass(frozen=True)
 class ComparisonConfig:
@@ -65,6 +74,7 @@ class ComparisonConfig:
     validation_windows_per_scenario: int
     evaluation_partition: str
     dataset_role: str
+    workers: int = 1
 
 
 def load_comparison_config(path: Path) -> ComparisonConfig:
@@ -82,6 +92,7 @@ def load_comparison_config(path: Path) -> ComparisonConfig:
         "scenarios",
         "mixture",
         "evaluation",
+        "parallel",
     }
     _reject_unknown(raw, allowed, "root")
     trajectory = _load_dataclass(raw, "trajectory", TrajectoryConfig)
@@ -134,6 +145,9 @@ def load_comparison_config(path: Path) -> ComparisonConfig:
     dataset_role = str(evaluation.get("dataset_role", "development_only"))
     if dataset_role != "development_only":
         raise ValueError("Phase A input must be declared development_only")
+    parallel = _mapping(raw.get("parallel", {}), "parallel")
+    _reject_unknown(parallel, {"workers"}, "parallel")
+    workers = _positive_int(parallel.get("workers", 1), "workers")
     return ComparisonConfig(
         ingestion_output=Path(raw["ingestion_output"]),
         output_dir=Path(raw["output_dir"]),
@@ -149,6 +163,7 @@ def load_comparison_config(path: Path) -> ComparisonConfig:
         validation_windows_per_scenario=validation_count,
         evaluation_partition=evaluation_partition,
         dataset_role=dataset_role,
+        workers=workers,
     )
 
 
@@ -168,6 +183,7 @@ def run_comparison(
         shutil.rmtree(config.output_dir)
     config.output_dir.mkdir(parents=True)
     started = perf_counter()
+    _WORKER_PEAK_RSS_BYTES[0] = 0
 
     cleaned, ingestion_manifest = load_ingestion_output(config.ingestion_output)
     observations, trajectory_summary, observation_report = (
@@ -230,6 +246,7 @@ def run_comparison(
         training_report[model_type] = {
             "best_epoch": result.best_epoch,
             "best_validation_mse": result.best_validation_mse,
+            "epochs_run": len(result.history),
             "elapsed_s": perf_counter() - train_started,
             "checkpoint": str(checkpoint.relative_to(config.output_dir)),
         }
@@ -258,12 +275,20 @@ def run_comparison(
 
     metric_frames: list[pd.DataFrame] = []
     scenario_reports: list[dict[str, Any]] = []
-    for scenario in evaluation_scenarios:
-        scenario_report, scenario_metrics = _evaluate_scenario(
-            evaluation,
-            scenario=scenario,
-            input_identity=input_identity,
-            target_key_digest=target_key_digest,
+    prepared_scenarios = _ordered_parallel_map(
+        _prepare_evaluation_scenario,
+        evaluation_scenarios,
+        workers=config.workers,
+        shared={
+            "evaluation": evaluation,
+            "input_identity": input_identity,
+            "target_key_digest": target_key_digest,
+            "config": config,
+        },
+    )
+    for prepared in prepared_scenarios:
+        scenario_report, scenario_metrics = _score_evaluation_scenario(
+            prepared,
             evaluation_target_count=evaluation_target_count,
             models=model_results,
             config=config,
@@ -306,6 +331,8 @@ def run_comparison(
         "configuration": _config_to_dict(config),
         "elapsed_s": perf_counter() - started,
         "peak_memory_bytes": _peak_memory_bytes(),
+        "peak_worker_memory_bytes": _WORKER_PEAK_RSS_BYTES[0],
+        "workers": config.workers,
     }
     (config.output_dir / "run-report.json").write_text(
         json.dumps(report, indent=2, sort_keys=True, default=_json_default) + "\n"
@@ -328,46 +355,128 @@ def _build_training_mixture(
         },
         random_seed=config.training_seed_base,
     )
-    input_identity = degradation_input_identity(source)
-    sampled: list[WindowDataset] = []
-    for index, scenario in enumerate(scenarios):
-        degraded = simulate_telemetry_degradation(source, config=scenario)
-        schedule_dir = (
-            config.output_dir
-            / "schedules"
-            / "training"
-            / degraded["degradation_scenario_id"].iloc[0]
+    shared = {
+        "source": source,
+        "input_identity": degradation_input_identity(source),
+        "config": config,
+    }
+    sampled = list(
+        _ordered_parallel_map(
+            _training_scenario_windows,
+            list(enumerate(scenarios)),
+            workers=config.workers,
+            shared=shared,
         )
-        manifest = save_degradation_schedule(
-            degraded,
-            schedule_dir,
-            config=scenario,
-            input_dataset_identity=input_identity,
-            schedule_role="training",
-        )
-        schedule, loaded_manifest = load_degradation_schedule(
-            schedule_dir,
-            expected_input_dataset_identity=input_identity,
-        )
-        if manifest["sha256"] != loaded_manifest["sha256"]:
-            raise AssertionError("Persisted training schedule hash changed")
-        scheduled = attach_degradation_schedule(
-            source,
-            schedule,
-            scenario_id=str(manifest["scenario_id"]),
-        )
-        sampled.append(
-            build_causal_sequence_windows(
-                scheduled,
-                config=config.windows,
-                maximum_windows_per_partition={
-                    "train": config.training_windows_per_scenario,
-                    "validation": config.validation_windows_per_scenario,
-                },
-                random_seed=config.training_seed_base + index,
-            )
-        )
+    )
     return _concatenate_window_datasets(sampled), pool_report
+
+
+def _training_scenario_windows(task: tuple[int, DegradationConfig]) -> WindowDataset:
+    """Build one scenario's sampled training windows from worker-shared data."""
+    index, scenario = task
+    source: pd.DataFrame = _WORKER_SHARED["source"]
+    input_identity: str = _WORKER_SHARED["input_identity"]
+    config: ComparisonConfig = _WORKER_SHARED["config"]
+    degraded = simulate_telemetry_degradation(source, config=scenario)
+    schedule_dir = (
+        config.output_dir
+        / "schedules"
+        / "training"
+        / degraded["degradation_scenario_id"].iloc[0]
+    )
+    manifest = save_degradation_schedule(
+        degraded,
+        schedule_dir,
+        config=scenario,
+        input_dataset_identity=input_identity,
+        schedule_role="training",
+    )
+    schedule, loaded_manifest = load_degradation_schedule(
+        schedule_dir,
+        expected_input_dataset_identity=input_identity,
+    )
+    if manifest["sha256"] != loaded_manifest["sha256"]:
+        raise AssertionError("Persisted training schedule hash changed")
+    scheduled = attach_degradation_schedule(
+        source,
+        schedule,
+        scenario_id=str(manifest["scenario_id"]),
+    )
+    return build_causal_sequence_windows(
+        scheduled,
+        config=config.windows,
+        maximum_windows_per_partition={
+            "train": config.training_windows_per_scenario,
+            "validation": config.validation_windows_per_scenario,
+        },
+        random_seed=config.training_seed_base + index,
+    )
+
+
+# Data shared by every scenario task. Worker processes receive it once through
+# the pool initializer; the serial path sets it in-process. Tasks then carry
+# only their scenario, so both paths run identical code on identical inputs.
+_WORKER_SHARED: dict[str, Any] = {}
+
+
+def _initialize_worker(shared: dict[str, Any]) -> None:
+    torch.set_num_threads(1)
+    _WORKER_SHARED.clear()
+    _WORKER_SHARED.update(shared)
+
+
+def _ordered_parallel_map(
+    function: Callable[[_Task], _Result],
+    tasks: list[_Task],
+    *,
+    workers: int,
+    shared: dict[str, Any],
+) -> Iterator[_Result]:
+    """Yield ``function(task)`` in task order, with at most ``workers`` in flight.
+
+    Workers are spawned rather than forked so they never inherit the parent's
+    CUDA context. Capping in-flight tasks also caps how many finished results
+    wait in parent memory.
+    """
+    if workers <= 1:
+        _initialize_worker(shared)
+        try:
+            for task in tasks:
+                yield function(task)
+        finally:
+            _WORKER_SHARED.clear()
+        return
+
+    context = multiprocessing.get_context("spawn")
+    with ProcessPoolExecutor(
+        max_workers=workers,
+        mp_context=context,
+        initializer=_initialize_worker,
+        initargs=(shared,),
+    ) as executor:
+        remaining = iter(tasks)
+        pending: deque[Future[tuple[_Result, int]]] = deque(
+            executor.submit(_call_and_measure, function, task)
+            for task in islice(remaining, workers)
+        )
+        while pending:
+            result, worker_peak = pending.popleft().result()
+            _WORKER_PEAK_RSS_BYTES[0] = max(_WORKER_PEAK_RSS_BYTES[0], worker_peak)
+            for task in islice(remaining, 1):
+                pending.append(executor.submit(_call_and_measure, function, task))
+            yield result
+
+
+# Largest peak resident memory reported by any worker in the current run.
+_WORKER_PEAK_RSS_BYTES = [0]
+
+
+def _call_and_measure(
+    function: Callable[[_Task], _Result], task: _Task
+) -> tuple[_Result, int]:
+    """Run one task in a worker and return the worker's peak memory with it."""
+    result = function(task)
+    return result, _process_peak_rss_bytes()
 
 
 def _select_training_trajectory_pool(
@@ -410,16 +519,27 @@ def _select_training_trajectory_pool(
     return pool, report
 
 
-def _evaluate_scenario(
-    evaluation: pd.DataFrame,
-    *,
-    scenario: DegradationConfig,
-    input_identity: str,
-    target_key_digest: str,
-    evaluation_target_count: int,
-    models: dict[str, Any],
-    config: ComparisonConfig,
-) -> tuple[dict[str, Any], list[pd.DataFrame]]:
+@dataclass
+class _PreparedScenario:
+    """CPU-side results for one evaluation scenario, ready for GPU scoring."""
+
+    scenario: DegradationConfig
+    scenario_id: str
+    schedule_sha256: str
+    schedule_row_count: int
+    skipped_late_observations: int
+    windows: WindowDataset
+    windows_elapsed_s: float
+    accepted_lookup: pd.DataFrame
+    cpu_predictions: dict[str, tuple[pd.DataFrame, float]]
+
+
+def _prepare_evaluation_scenario(scenario: DegradationConfig) -> _PreparedScenario:
+    """Persist the schedule, build windows, and run the CPU estimators."""
+    evaluation: pd.DataFrame = _WORKER_SHARED["evaluation"]
+    input_identity: str = _WORKER_SHARED["input_identity"]
+    target_key_digest: str = _WORKER_SHARED["target_key_digest"]
+    config: ComparisonConfig = _WORKER_SHARED["config"]
     degraded_generated = simulate_telemetry_degradation(evaluation, config=scenario)
     scenario_id = str(degraded_generated["degradation_scenario_id"].iloc[0])
     schedule_dir = config.output_dir / "schedules" / "evaluation" / scenario_id
@@ -450,29 +570,83 @@ def _evaluate_scenario(
     windows_started = perf_counter()
     windows = build_causal_sequence_windows(accepted, config=config.windows)
     windows_elapsed = perf_counter() - windows_started
-    producers = {
+    accepted_lookup = accepted.loc[
+        accepted["is_accepted_input"],
+        ["trajectory_id", "event_time_s", "arrival_time_s", "is_accepted_input"],
+    ].reset_index(drop=True)
+    producers: dict[str, Callable[[], pd.DataFrame]] = {
         "dead_reckoning": lambda: predict_causal_dead_reckoning(accepted),
         "ekf": lambda: predict_ekf(accepted),
-        "gru": lambda: predict_recurrent_model(
-            windows, models["gru"], partition=config.evaluation_partition
-        ),
-        "lstm": lambda: predict_recurrent_model(
-            windows, models["lstm"], partition=config.evaluation_partition
-        ),
     }
-    prediction_results: dict[str, tuple[pd.DataFrame, float]] = {}
-    for model_name, producer in producers.items():
-        started = perf_counter()
-        predictions = producer()
-        elapsed = perf_counter() - started
-        if not predictions.empty:
-            _assert_prediction_causality(predictions, accepted)
-            predictions["model"] = model_name
-            predictions = add_horizon_bucket(add_error_columns(predictions))
-        output = config.output_dir / "evaluation" / scenario_id / model_name
-        output.mkdir(parents=True, exist_ok=True)
-        predictions.to_parquet(output / "predictions.parquet", index=False)
-        prediction_results[model_name] = (predictions, elapsed)
+    cpu_predictions = {
+        model_name: _run_estimator(
+            model_name,
+            producer,
+            accepted_lookup=accepted_lookup,
+            scenario_id=scenario_id,
+            config=config,
+        )
+        for model_name, producer in producers.items()
+    }
+    return _PreparedScenario(
+        scenario=scenario,
+        scenario_id=scenario_id,
+        schedule_sha256=str(manifest["sha256"]),
+        schedule_row_count=int(manifest["row_count"]),
+        skipped_late_observations=skipped_late,
+        windows=windows,
+        windows_elapsed_s=windows_elapsed,
+        accepted_lookup=accepted_lookup,
+        cpu_predictions=cpu_predictions,
+    )
+
+
+def _run_estimator(
+    model_name: str,
+    producer: Callable[[], pd.DataFrame],
+    *,
+    accepted_lookup: pd.DataFrame,
+    scenario_id: str,
+    config: ComparisonConfig,
+) -> tuple[pd.DataFrame, float]:
+    """Time one estimator, check causality, and persist its predictions."""
+    started = perf_counter()
+    predictions = producer()
+    elapsed = perf_counter() - started
+    if not predictions.empty:
+        _assert_prediction_causality(predictions, accepted_lookup)
+        predictions["model"] = model_name
+        predictions = add_horizon_bucket(add_error_columns(predictions))
+    output = config.output_dir / "evaluation" / scenario_id / model_name
+    output.mkdir(parents=True, exist_ok=True)
+    predictions.to_parquet(output / "predictions.parquet", index=False)
+    return predictions, elapsed
+
+
+def _score_evaluation_scenario(
+    prepared: _PreparedScenario,
+    *,
+    evaluation_target_count: int,
+    models: dict[str, Any],
+    config: ComparisonConfig,
+) -> tuple[dict[str, Any], list[pd.DataFrame]]:
+    """Run the recurrent models in this process and score all four estimators."""
+    scenario_id = prepared.scenario_id
+    windows = prepared.windows
+    prediction_results = dict(prepared.cpu_predictions)
+    for model_name in ("gru", "lstm"):
+        prediction_results[model_name] = _run_estimator(
+            model_name,
+            partial(
+                predict_recurrent_model,
+                windows,
+                models[model_name],
+                partition=config.evaluation_partition,
+            ),
+            accepted_lookup=prepared.accepted_lookup,
+            scenario_id=scenario_id,
+            config=config,
+        )
 
     common_keys = _common_prediction_keys(
         [predictions for predictions, _ in prediction_results.values()]
@@ -532,12 +706,12 @@ def _evaluate_scenario(
     return (
         {
             "scenario_id": scenario_id,
-            "configuration": asdict(scenario),
-            "schedule_sha256": manifest["sha256"],
-            "schedule_row_count": manifest["row_count"],
-            "skipped_late_observations": skipped_late,
+            "configuration": asdict(prepared.scenario),
+            "schedule_sha256": prepared.schedule_sha256,
+            "schedule_row_count": prepared.schedule_row_count,
+            "skipped_late_observations": prepared.skipped_late_observations,
             "window_count": len(windows.metadata),
-            "window_build_elapsed_s": windows_elapsed,
+            "window_build_elapsed_s": prepared.windows_elapsed_s,
             "common_scoring_target_count": common_target_count,
             "models": model_reports,
         },
@@ -695,11 +869,27 @@ def _config_to_dict(config: ComparisonConfig) -> dict[str, Any]:
         "validation_windows_per_scenario": config.validation_windows_per_scenario,
         "evaluation_partition": config.evaluation_partition,
         "dataset_role": config.dataset_role,
+        "workers": config.workers,
     }
 
 
 def _peak_memory_bytes() -> int:
     return int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024)
+
+
+def _process_peak_rss_bytes() -> int:
+    """Peak resident memory of this process alone.
+
+    ``ru_maxrss`` survives fork and exec, so a spawned worker would report the
+    parent's peak at launch time. Linux ``VmHWM`` resets on exec.
+    """
+    try:
+        for line in Path("/proc/self/status").read_text().splitlines():
+            if line.startswith("VmHWM:"):
+                return int(line.split()[1]) * 1024
+    except OSError:
+        pass
+    return _peak_memory_bytes()
 
 
 def _load_dataclass(raw: dict[str, Any], key: str, cls: type[Any]) -> Any:
