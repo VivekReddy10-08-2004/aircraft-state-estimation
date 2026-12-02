@@ -9,6 +9,7 @@ from aircraft_state_estimation.data import (
     WindowConfig,
     add_local_enu_coordinates,
     build_fixed_windows,
+    construct_position_observations,
     construct_trajectories,
     create_split_manifest,
 )
@@ -48,6 +49,92 @@ def test_trajectory_segmentation_on_time_gap_and_jump() -> None:
     assert trajectories["trajectory_id"].nunique() == 2
     assert summary["point_count"].tolist() == [4, 4]
     assert trajectories["segment_break_time_gap"].sum() == 1
+
+
+def test_repeated_positions_use_position_update_time_for_jump_checks() -> None:
+    source = pd.DataFrame(
+        {
+            "icao24": ["abc123"] * 8,
+            "timestamp_s": list(range(8)),
+            "last_position_update_s": [0, 0, 0, 3, 3, 3, 6, 6],
+            "latitude_deg": [40.0] * 3 + [40.00675] * 3 + [40.0135] * 2,
+            "longitude_deg": [-73.0] * 8,
+            "baro_altitude_m": [1000.0] * 8,
+        }
+    )
+
+    observations, summary, _ = construct_position_observations(
+        source,
+        config=TrajectoryConfig(minimum_points=1),
+    )
+
+    assert observations["preliminary_break_position_jump"].sum() == 0
+    assert observations["segment_break_position_jump"].sum() == 0
+    assert len(summary) == 1
+
+
+def test_real_position_jump_splits_in_final_pass() -> None:
+    source = pd.DataFrame(
+        {
+            "icao24": ["abc123"] * 4,
+            "timestamp_s": [0, 1, 2, 3],
+            "last_position_update_s": [0, 0, 0, 3],
+            "latitude_deg": [40.0, 40.0, 40.0, 40.018],
+            "longitude_deg": [-73.0] * 4,
+            "baro_altitude_m": [1000.0] * 4,
+        }
+    )
+
+    observations, summary, _ = construct_position_observations(
+        source,
+        config=TrajectoryConfig(minimum_points=1),
+    )
+
+    assert observations["preliminary_break_position_jump"].sum() == 0
+    assert observations["segment_break_position_jump"].sum() == 1
+    assert len(summary) == 2
+
+
+def test_time_gap_still_splits_in_preliminary_pass() -> None:
+    source = pd.DataFrame(
+        {
+            "icao24": ["abc123"] * 4,
+            "timestamp_s": [0, 1, 200, 201],
+            "last_position_update_s": [0, 1, 200, 201],
+            "latitude_deg": [40.0, 40.001, 40.002, 40.003],
+            "longitude_deg": [-73.0] * 4,
+            "baro_altitude_m": [1000.0] * 4,
+        }
+    )
+
+    observations, summary, _ = construct_position_observations(
+        source,
+        config=TrajectoryConfig(minimum_points=1),
+    )
+
+    assert observations["preliminary_break_time_gap"].sum() == 1
+    assert observations["preliminary_trajectory_id"].nunique() == 2
+    assert len(summary) == 2
+
+
+def test_trajectory_jump_checks_remain_enabled_by_default() -> None:
+    source = pd.DataFrame(
+        {
+            "icao24": ["abc123", "abc123"],
+            "timestamp_s": [0, 1],
+            "latitude_deg": [40.0, 40.018],
+            "longitude_deg": [-73.0, -73.0],
+            "baro_altitude_m": [1000.0, 1000.0],
+        }
+    )
+
+    trajectories, summary = construct_trajectories(
+        source,
+        config=TrajectoryConfig(minimum_points=1),
+    )
+
+    assert trajectories["segment_break_position_jump"].sum() == 1
+    assert len(summary) == 2
 
 
 def test_enu_coordinates_have_local_origin_and_velocity_convention() -> None:

@@ -96,5 +96,6 @@ def test_altitude_spike_starts_a_new_trajectory() -> None:
     )
 
     assert observations["trajectory_id"].nunique() == 2
-    assert observations["preliminary_break_altitude_jump"].sum() == 1
+    assert observations["preliminary_break_altitude_jump"].sum() == 0
+    assert observations["segment_break_altitude_jump"].sum() == 1
     assert summary["point_count"].tolist() == [2, 1]

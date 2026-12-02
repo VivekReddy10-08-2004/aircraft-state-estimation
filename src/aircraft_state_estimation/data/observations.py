@@ -38,10 +38,11 @@ def construct_position_observations(
 ) -> tuple[pd.DataFrame, pd.DataFrame, ObservationConstructionReport]:
     """Segment, reduce repeated positions, and segment again by event time.
 
-    Preliminary segmentation uses the source ``timestamp_s``. Repeated
+    Preliminary segmentation uses source ``timestamp_s`` gaps only. Repeated
     position updates are then removed independently inside each preliminary
     trajectory. Final segmentation uses ``last_position_update_s`` as the
-    event time and cannot merge preliminary trajectories.
+    event time, applies position and altitude jump checks, and cannot merge
+    preliminary trajectories.
     """
     config = config or TrajectoryConfig()
     required = {
@@ -55,7 +56,11 @@ def construct_position_observations(
     if missing:
         raise ValueError(f"Missing observation columns: {sorted(missing)}")
 
-    preliminary, preliminary_summary = construct_trajectories(cleaned, config=config)
+    preliminary, preliminary_summary = construct_trajectories(
+        cleaned,
+        config=config,
+        apply_jump_checks=False,
+    )
     preliminary = preliminary.rename(
         columns={
             "trajectory_id": "preliminary_trajectory_id",

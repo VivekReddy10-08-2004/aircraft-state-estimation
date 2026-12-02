@@ -38,6 +38,7 @@ def construct_trajectories(
     frame: pd.DataFrame,
     *,
     config: TrajectoryConfig | None = None,
+    apply_jump_checks: bool = True,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Segment rows using time gaps and implausible geographic jumps.
 
@@ -75,16 +76,20 @@ def construct_trajectories(
     first_for_aircraft = grouped.cumcount().eq(0)
     invalid_time_order = df["delta_time_s"].le(0).fillna(False)
     excessive_gap = df["delta_time_s"].gt(config.maximum_gap_s).fillna(False)
-    position_jump = (
-        df["implied_ground_speed_mps"]
-        .gt(config.maximum_implied_speed_mps)
-        .fillna(False)
-    )
-    altitude_jump = (
-        df["implied_vertical_speed_mps"]
-        .gt(config.maximum_implied_vertical_speed_mps)
-        .fillna(False)
-    )
+    if apply_jump_checks:
+        position_jump = (
+            df["implied_ground_speed_mps"]
+            .gt(config.maximum_implied_speed_mps)
+            .fillna(False)
+        )
+        altitude_jump = (
+            df["implied_vertical_speed_mps"]
+            .gt(config.maximum_implied_vertical_speed_mps)
+            .fillna(False)
+        )
+    else:
+        position_jump = pd.Series(False, index=df.index)
+        altitude_jump = pd.Series(False, index=df.index)
     df["segment_break_time_gap"] = excessive_gap
     df["segment_break_position_jump"] = position_jump
     df["segment_break_altitude_jump"] = altitude_jump
