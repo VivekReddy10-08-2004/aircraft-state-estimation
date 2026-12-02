@@ -44,6 +44,7 @@ def construct_trajectories(
 
     Returns the observations with trajectory metadata and a one-row-per-track
     summary. Short tracks are retained and flagged rather than silently lost.
+    When jump checks are disabled, their output flags remain present and false.
     """
     config = config or TrajectoryConfig()
     required = {"icao24", "timestamp_s", "latitude_deg", "longitude_deg"}
