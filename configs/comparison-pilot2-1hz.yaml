@@ -38,6 +38,7 @@ scenarios:
 mixture:
   training_windows_per_scenario: 50000
   validation_windows_per_scenario: 10000
+  training_trajectory_fraction: 1.0
 
 evaluation:
   partition: validation

@@ -11,6 +11,7 @@ import torch
 
 from aircraft_state_estimation.comparison_pipeline import (
     ComparisonConfig,
+    _select_training_trajectory_pool,
     load_comparison_config,
     run_comparison,
 )
@@ -34,6 +35,7 @@ def test_pilot_config_is_training_ready() -> None:
     assert config.recurrent.batch_size == 256
     assert config.recurrent.epochs >= 20
     assert config.training_windows_per_scenario >= 50_000
+    assert config.training_trajectory_fraction == 1.0
     assert config.trajectory.maximum_implied_vertical_speed_mps == 100
 
 
@@ -123,6 +125,9 @@ def test_comparison_runner_smoke_test(tmp_path: Path) -> None:
     schedule_manifests = list(output.glob("schedules/**/schedule-manifest.json"))
     assert len(schedule_manifests) == 2
     assert np.isfinite(report["training"]["gru"]["best_validation_mse"])
+    for pool in report["training_trajectory_pool"].values():
+        assert pool["trajectory_count"] == pool["available_trajectory_count"]
+        assert pool["row_count"] == pool["available_row_count"]
     scenario = report["scenarios"][0]
     assert scenario["common_scoring_target_count"] > 0
     assert {
@@ -137,6 +142,48 @@ def test_comparison_runner_smoke_test(tmp_path: Path) -> None:
                 evaluation_partition="test",
             )
         )
+
+
+def test_training_trajectory_fractions_are_nested_and_keep_full_validation() -> None:
+    rows = []
+    for partition, count in (("train", 8), ("validation", 4)):
+        for index in range(count):
+            rows.extend(
+                {
+                    "trajectory_id": f"{partition}-{index}",
+                    "partition": partition,
+                }
+                for _ in range(index + 10)
+            )
+    source = pd.DataFrame(rows)
+    quarter, quarter_report = _select_training_trajectory_pool(
+        source,
+        required_windows={"train": 1, "validation": 1},
+        random_seed=42,
+        training_fraction=0.25,
+    )
+    half, half_report = _select_training_trajectory_pool(
+        source,
+        required_windows={"train": 1, "validation": 1},
+        random_seed=42,
+        training_fraction=0.5,
+    )
+    full, full_report = _select_training_trajectory_pool(
+        source,
+        required_windows={"train": 1, "validation": 1},
+        random_seed=42,
+        training_fraction=1.0,
+    )
+
+    quarter_train = set(quarter.loc[quarter["partition"].eq("train"), "trajectory_id"])
+    half_train = set(half.loc[half["partition"].eq("train"), "trajectory_id"])
+    full_train = set(full.loc[full["partition"].eq("train"), "trajectory_id"])
+    assert quarter_train < half_train < full_train
+    assert quarter_report["train"]["trajectory_count"] == 2
+    assert half_report["train"]["trajectory_count"] == 4
+    assert full_report["train"]["trajectory_count"] == 8
+    assert quarter_report["validation"]["trajectory_count"] == 4
+    assert half_report["validation"] == full_report["validation"]
 
 
 def test_parallel_scenarios_match_serial_run(tmp_path: Path) -> None:

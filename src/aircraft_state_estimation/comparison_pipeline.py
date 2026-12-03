@@ -10,7 +10,7 @@ import shutil
 from collections import deque
 from collections.abc import Callable, Iterator
 from concurrent.futures import Future, ProcessPoolExecutor
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, fields, replace
 from functools import partial
 from itertools import islice
 from pathlib import Path
@@ -74,6 +74,7 @@ class ComparisonConfig:
     validation_windows_per_scenario: int
     evaluation_partition: str
     dataset_role: str
+    training_trajectory_fraction: float = 1.0
     workers: int = 1
 
 
@@ -126,7 +127,11 @@ def load_comparison_config(path: Path) -> ComparisonConfig:
     mixture = _mapping(raw.get("mixture", {}), "mixture")
     _reject_unknown(
         mixture,
-        {"training_windows_per_scenario", "validation_windows_per_scenario"},
+        {
+            "training_windows_per_scenario",
+            "validation_windows_per_scenario",
+            "training_trajectory_fraction",
+        },
         "mixture",
     )
     training_count = _positive_int(
@@ -136,6 +141,10 @@ def load_comparison_config(path: Path) -> ComparisonConfig:
     validation_count = _positive_int(
         mixture.get("validation_windows_per_scenario"),
         "validation_windows_per_scenario",
+    )
+    training_fraction = _unit_fraction(
+        mixture.get("training_trajectory_fraction", 1.0),
+        "training_trajectory_fraction",
     )
     evaluation = _mapping(raw.get("evaluation", {}), "evaluation")
     _reject_unknown(evaluation, {"partition", "dataset_role"}, "evaluation")
@@ -163,6 +172,7 @@ def load_comparison_config(path: Path) -> ComparisonConfig:
         validation_windows_per_scenario=validation_count,
         evaluation_partition=evaluation_partition,
         dataset_role=dataset_role,
+        training_trajectory_fraction=training_fraction,
         workers=workers,
     )
 
@@ -175,6 +185,10 @@ def run_comparison(
         raise ValueError("Phase A cannot evaluate the test partition")
     if config.dataset_role != "development_only":
         raise ValueError("Phase A input must be declared development_only")
+    _unit_fraction(
+        config.training_trajectory_fraction,
+        "training_trajectory_fraction",
+    )
     if config.output_dir.exists():
         if not overwrite:
             raise FileExistsError(
@@ -354,6 +368,7 @@ def _build_training_mixture(
             "validation": config.validation_windows_per_scenario,
         },
         random_seed=config.training_seed_base,
+        training_fraction=config.training_trajectory_fraction,
     )
     shared = {
         "source": source,
@@ -402,7 +417,7 @@ def _training_scenario_windows(task: tuple[int, DegradationConfig]) -> WindowDat
         schedule,
         scenario_id=str(manifest["scenario_id"]),
     )
-    return build_causal_sequence_windows(
+    windows = build_causal_sequence_windows(
         scheduled,
         config=config.windows,
         maximum_windows_per_partition={
@@ -411,6 +426,19 @@ def _training_scenario_windows(task: tuple[int, DegradationConfig]) -> WindowDat
         },
         random_seed=config.training_seed_base + index,
     )
+    counts = windows.metadata["partition"].value_counts()
+    expected = {
+        "train": config.training_windows_per_scenario,
+        "validation": config.validation_windows_per_scenario,
+    }
+    for partition, required in expected.items():
+        actual = int(counts.get(partition, 0))
+        if actual != required:
+            raise ValueError(
+                f"Scenario {manifest['scenario_id']} produced {actual} "
+                f"{partition} windows; {required} required"
+            )
+    return windows
 
 
 # Data shared by every scenario task. Worker processes receive it once through
@@ -484,9 +512,9 @@ def _select_training_trajectory_pool(
     *,
     required_windows: dict[str, int],
     random_seed: int,
-    oversampling_factor: int = 4,
+    training_fraction: float,
 ) -> tuple[pd.DataFrame, dict[str, Any]]:
-    """Select one deterministic pool reused by every training scenario."""
+    """Select nested trajectory subsets; validation always uses its full pool."""
     rng = np.random.default_rng(random_seed)
     selected_trajectories: list[str] = []
     report: dict[str, Any] = {}
@@ -494,26 +522,28 @@ def _select_training_trajectory_pool(
         partition_rows = source.loc[source["partition"].eq(partition)]
         counts = partition_rows.groupby("trajectory_id", sort=False).size()
         trajectory_ids = counts.index.to_numpy(dtype=str)
-        rng.shuffle(trajectory_ids)
-        target_rows = required * oversampling_factor
-        selected: list[str] = []
-        available_rows = 0
-        for trajectory_id in trajectory_ids:
-            selected.append(trajectory_id)
-            available_rows += int(counts.loc[trajectory_id])
-            if available_rows >= target_rows:
-                break
-        if available_rows < required:
+        available_trajectory_count = len(trajectory_ids)
+        available_row_count = int(counts.sum())
+        fraction = training_fraction if partition == "train" else 1.0
+        if fraction < 1.0:
+            rng.shuffle(trajectory_ids)
+            selected_count = max(1, int(np.ceil(available_trajectory_count * fraction)))
+            trajectory_ids = trajectory_ids[:selected_count]
+        selected = trajectory_ids.tolist()
+        selected_rows = int(counts.loc[selected].sum()) if selected else 0
+        if selected_rows < required:
             raise ValueError(
-                f"Training pool has only {available_rows} {partition} rows; "
+                f"Training pool has only {selected_rows} {partition} rows; "
                 f"{required} windows requested"
             )
         selected_trajectories.extend(selected)
         report[partition] = {
             "trajectory_count": len(selected),
-            "row_count": available_rows,
+            "row_count": selected_rows,
+            "available_trajectory_count": available_trajectory_count,
+            "available_row_count": available_row_count,
+            "trajectory_fraction": fraction,
             "requested_windows_per_scenario": required,
-            "oversampling_factor": oversampling_factor,
         }
     pool = source.loc[source["trajectory_id"].isin(selected_trajectories)].copy()
     return pool, report
@@ -927,6 +957,15 @@ def _positive_int(value: Any, name: str) -> int:
     return value
 
 
+def _unit_fraction(value: Any, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"{name} must be numeric")
+    result = float(value)
+    if not np.isfinite(result) or not 0 < result <= 1:
+        raise ValueError(f"{name} must be greater than 0 and at most 1")
+    return result
+
+
 def _json_default(value: Any) -> Any:
     if isinstance(value, tuple):
         return list(value)
@@ -942,15 +981,23 @@ def parse_args() -> argparse.Namespace:
         description="Run the Task 7 four-estimator comparison"
     )
     parser.add_argument("--config", type=Path, required=True)
+    parser.add_argument("--output-dir", type=Path)
+    parser.add_argument("--training-trajectory-fraction", type=float)
     parser.add_argument("--overwrite", action="store_true")
     return parser.parse_args()
 
 
 def main() -> None:
     args = parse_args()
-    report = run_comparison(
-        load_comparison_config(args.config), overwrite=args.overwrite
-    )
+    config = load_comparison_config(args.config)
+    if args.output_dir is not None:
+        config = replace(config, output_dir=args.output_dir)
+    if args.training_trajectory_fraction is not None:
+        config = replace(
+            config,
+            training_trajectory_fraction=args.training_trajectory_fraction,
+        )
+    report = run_comparison(config, overwrite=args.overwrite)
     print(f"Eligible rows: {report['eligible_rows']:,}")
     print(f"Evaluation targets: {report['evaluation_target_count']:,}")
     print(f"Scenarios: {len(report['scenarios'])}")
