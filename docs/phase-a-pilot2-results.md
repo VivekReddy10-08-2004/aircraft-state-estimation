@@ -7,9 +7,9 @@ correctly, the results, and the limits on interpreting them.
 
 | Item | Value |
 | --- | --- |
-| Status | Complete. Segmentation issue resolved and Phase A rerun passed (section 9). |
-| Runs | Original: 2026-12-01, 2 h 10 min 30 s; repaired: 2026-12-02, 19 min 09 s |
-| Code | Original `59434b4`; repaired `7168209` |
+| Status | Complete. Segmentation and post-segmentation pool-cap issues resolved (sections 9 and 14). |
+| Runs | Original: 2026-12-01, 2 h 10 min 30 s; segmentation fix: 2026-12-02, 19 min 09 s; full-pool: 2026-12-02, 29 min 15 s |
+| Code | Original `59434b4`; segmentation fix `7168209`; full-pool `bb8c0f4` |
 | Data | one hour, partition `1673892000`, Northeast box |
 | Evaluated partition | `validation` (dataset role `development_only`) |
 | Scenario grid | 5 fixed delays × 4 packet-loss levels = 20 scenarios |
@@ -35,6 +35,7 @@ correctly, the results, and the limits on interpreting them.
 11. [Runtime and resources](#11-runtime-and-resources)
 12. [Artifact inventory](#12-artifact-inventory)
 13. [Next steps](#13-next-steps)
+14. [Full-pool rerun and data scaling](#14-full-pool-rerun-and-data-scaling)
 
 ---
 
@@ -54,13 +55,13 @@ of the vertical gap. The remaining gap is attributed to tuning.
 
 ### 1.2 Checkpoint selection overlaps evaluation
 
-The GRU and LSTM checkpoints were chosen by best validation MSE on a pool of
-**464 validation trajectories**. The same 464 trajectories are among the
-**1,887 validation trajectories evaluated** (24.6% of trajectories, about
-26.6% of scored targets). This biases results slightly toward the recurrent
-models. Section 8 measures the effect: none for the GRU, about 4% in the
-LSTM's favour at 15 s delay. Acceptable for a pipeline check; Phase E must
-split validation by aircraft into a selection part and a reporting part.
+The original run chose checkpoints on 464 of the 1,887 evaluated validation
+trajectories. After segmentation repair, the capped rerun used 91 of 348
+(26.1%). The corrected full-pool run uses all 348 for checkpoint selection,
+so selection and reporting now overlap completely. This is acceptable only
+for this development pipeline and scaling check. Phase B must split
+validation by aircraft into disjoint selection and reporting parts before
+model comparisons are treated as results.
 
 ### 1.3 `development_only` is a label, not an exclusion
 
@@ -335,15 +336,20 @@ completed, so all passed.
 
 ### 6.1 Training data
 
-| Item | Train | Validation |
-| --- | --- | --- |
-| Trajectory pool (shared by all 20 scenarios) | 2,325 trajectories, 201,294 rows | 464 trajectories, 40,021 rows |
-| Windows per scenario | 50,000 | 10,000 |
-| Mixture total | 1,000,000 | 200,000 |
+| Run | Train trajectories / rows | Validation trajectories / rows |
+| --- | ---: | ---: |
+| Original fragmented data | 2,325 / 201,294 | 464 / 40,021 |
+| Segmentation fixed, old row cap | 388 / 200,096 | 91 / 40,193 |
+| Segmentation fixed, full pool | **1,321 / 684,721** | **348 / 155,080** |
 
-Pool selection: trajectories shuffled with seed 10000, taken until rows reach
-4× the requested windows. Windows sampled per scenario by reservoir sampling
-(seed 10000 + scenario index).
+The old rule stopped adding trajectories after reaching four times the window
+budget. Once trajectories became longer, that unchanged row threshold reduced
+training to 388 of 1,321 available trajectories and validation to 91 of 348.
+`bb8c0f4` removes the row cap: the normal run now uses every eligible train
+and validation trajectory. Each of the 20 scenarios still samples exactly
+50,000 train and 10,000 validation windows, for mixtures of 1,000,000 and
+200,000 windows. Sections 6.2–6.3 preserve the original run's model evidence;
+the current full-pool evidence is in section 14.
 
 ### 6.2 Models
 
@@ -639,6 +645,19 @@ continuous position-update sequence. The gate is satisfied: first-pass breaks
 fell to the 188 real time gaps, final trajectories fell to a few thousand, and
 the median trajectory is much longer than 30 observations.
 
+That rerun also exposed a separate training-pool issue because the old pool
+rule capped rows rather than trajectories:
+
+| Pool | Before segmentation fix | Segmentation fix with old cap | Available / full-pool rerun |
+| --- | ---: | ---: | ---: |
+| Training trajectories | 2,325 | 388 | **1,321** |
+| Training rows | 201,294 | 200,096 | **684,721** |
+| Validation trajectories | 464 | 91 | **348** |
+| Validation rows | 40,021 | 40,193 | **155,080** |
+
+The segmentation gate itself remains valid. The pool-cap correction and its
+separate full-pool rerun are recorded in section 14.
+
 At 15 s delay and 10% loss, recurrent coverage rose from 0.851 to 0.972 and
 common scoring targets rose from 128,557 to 150,692. Fragment starts no longer
 remove a large share of long-delay targets.
@@ -822,7 +841,70 @@ only.
 1. **Phase B:** exclude hour `2023-01-16T18` from the final dataset (or at
    least from test); split validation by aircraft into selection and
    reporting parts.
-2. **Short-horizon recurrent error:** consider a horizon-weighted loss or
-   blending with DR at short horizons.
+2. **Short-horizon recurrent error:** fix the recurrent models' unnecessary
+   correction at zero delay before Phase B.
 3. **Phase E:** tune the EKF on validation, bootstrap confidence intervals by
    aircraft, and evaluate once on the frozen test set.
+
+---
+
+## 14. Full-pool rerun and data scaling
+
+### 14.1 Method
+
+The corrected runner uses every eligible training trajectory by default.
+For this check, seed 42 deterministically selected nested prefixes containing
+25%, 50%, and 100% of the 1,321 training trajectories. All runs used all 348
+validation trajectories and the same fixed budget of 50,000 train plus 10,000
+validation windows per scenario. This isolates trajectory diversity; it does
+not increase optimizer steps with the pool size.
+
+The evaluation target digest and all 20 evaluation schedule hashes match
+across the three runs. DR and EKF metric rows are identical, confirming that
+only recurrent training data changed.
+
+### 14.2 Pool, training, and resources
+
+| Train fraction | Train trajectories | Train rows | Validation trajectories / rows | GRU best epoch / run | GRU val MSE | LSTM best epoch / run | LSTM val MSE | External wall time | Peak RSS |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 25% | 331 | 165,205 | 348 / 155,080 | 4 / 9 | 0.5645 | 6 / 11 | 0.5980 | 17m 33s | 8.11 GiB |
+| 50% | 661 | 344,376 | 348 / 155,080 | 9 / 14 | **0.4876** | 10 / 15 | 0.4864 | 22m 25s | 8.13 GiB |
+| 100% | **1,321** | **684,721** | 348 / 155,080 | 13 / 18 | 0.5032 | 15 / 20 | **0.4860** | 29m 15s | 8.32 GiB |
+
+Every scenario produced exactly its requested window count. All runs remained
+below the 16 GiB limit.
+
+### 14.3 Scaling result
+
+Mean horizontal error at 10% packet loss, in metres:
+
+| Delay | DR | GRU 25% | GRU 50% | GRU 100% | LSTM 25% | LSTM 50% | LSTM 100% |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 s | **1.3** | 10.2 | 12.9 | 11.7 | 7.8 | 7.7 | 7.5 |
+| 2 s | **14.7** | 18.5 | 20.2 | 19.7 | 17.4 | 16.7 | 16.4 |
+| 5 s | **20.6** | 22.1 | 23.7 | 22.4 | 21.9 | 21.5 | 21.1 |
+| 10 s | 38.0 | 35.5 | 34.7 | **33.3** | 37.9 | 34.4 | **33.3** |
+| 15 s | 65.2 | 60.1 | 56.1 | **54.6** | 66.0 | 57.3 | **55.2** |
+
+The scaling check passes its intended diagnostic: at 10–15 s, where learned
+motion corrections help, both recurrent models improve as trajectory diversity
+increases. The full-pool GRU reduces 15 s error by 5.5 m relative to 25%; the
+LSTM reduces it by 10.8 m. Short-horizon GRU error is not monotonic, and GRU
+validation MSE is slightly lower at 50% than 100%. With one seed and complete
+checkpoint-selection/reporting overlap, neither difference supports a model
+claim.
+
+The zero-delay defect remains: at 10% loss, DR is 1.3 m while the full-pool
+GRU/LSTM are 11.7/7.5 m. More data did not solve it; it must be addressed
+before Phase B.
+
+### 14.4 Artifacts
+
+| Fraction | Directory | Run-report SHA-256 |
+| ---: | --- | --- |
+| 25% | `artifacts/comparison/pilot2-2023-01-16T18-northeast-scale-25/` | `fdf64ca3f61644f6670e0be272a33119a6b439fbb8773e779790566118c66568` |
+| 50% | `artifacts/comparison/pilot2-2023-01-16T18-northeast-scale-50/` | `c8a7e537d290805b68e8a197b2ec031e26a019178096ca54d816e8ec0a30427f` |
+| 100% | `artifacts/comparison/pilot2-2023-01-16T18-northeast-full-pool/` | `315d0c22547a116e8f3fdf0b9635b82aabfbb43edab8422d1a0eb6f1272542b3` |
+
+The 100% `metrics.csv` SHA-256 is
+`29270dcf52ffe1e4afbf84ac07ee107f30316fc8dc81d99e5300654743aad28e`.
