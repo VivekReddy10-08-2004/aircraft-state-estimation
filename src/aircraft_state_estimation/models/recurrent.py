@@ -24,6 +24,9 @@ SHARED_TARGET_NAMES = (
     "velocity_north_mps",
     "velocity_up_mps",
 )
+# The learned correction to dead reckoning ramps linearly from zero at a zero
+# prediction horizon (where DR is exact) to full strength at this horizon.
+CORRECTION_RAMP_S = 5.0
 
 
 @dataclass(frozen=True)
@@ -163,7 +166,8 @@ def fit_sequence_standardizer(
     if missing_index is not None:
         feature_mean[missing_index] = 0.0
         feature_scale[missing_index] = 1.0
-    target_mean = training_targets.mean(axis=0)
+    # Zero mean keeps a gated (zero) output equal to a zero correction.
+    target_mean = np.zeros(training_targets.shape[-1], dtype=training_targets.dtype)
     target_scale = training_targets.std(axis=0)
     target_scale = np.where(target_scale < 1e-8, 1.0, target_scale)
     return SequenceStandardizer(
@@ -206,6 +210,8 @@ def train_recurrent_model(
     validation_targets = _device_tensor(
         standardizer.transform_targets(dataset.targets[validation]), device
     )
+    training_gates = _device_tensor(_correction_gate(dataset, training), device)
+    validation_gates = _device_tensor(_correction_gate(dataset, validation), device)
     generator = torch.Generator().manual_seed(config.random_seed)
     training_count = len(training_features)
     validation_count = len(validation_features)
@@ -239,7 +245,9 @@ def train_recurrent_model(
             batch_features = training_features.index_select(0, indices)
             batch_targets = training_targets.index_select(0, indices)
             optimizer.zero_grad(set_to_none=True)
-            predictions = model(batch_features)
+            predictions = model(batch_features) * training_gates.index_select(
+                0, indices
+            )
             loss = loss_function(predictions, batch_targets)
             loss.backward()
             optimizer.step()
@@ -251,7 +259,7 @@ def train_recurrent_model(
                 stop = start + validation_batch_size
                 batch_features = validation_features[start:stop]
                 batch_targets = validation_targets[start:stop]
-                predictions = model(batch_features)
+                predictions = model(batch_features) * validation_gates[start:stop]
                 loss = loss_function(predictions, batch_targets)
                 validation_loss += loss.detach() * len(batch_features)
         validation_mse = float(validation_loss) / validation_count
@@ -289,6 +297,13 @@ def train_recurrent_model(
         best_epoch=best_epoch,
         best_validation_mse=best_validation_mse,
     )
+
+
+def _correction_gate(dataset: WindowDataset, selected: np.ndarray) -> np.ndarray:
+    if "prediction_horizon_s" not in dataset.metadata:
+        raise ValueError("Window metadata must include prediction_horizon_s")
+    horizon = dataset.metadata["prediction_horizon_s"].to_numpy(dtype=np.float32)
+    return np.clip(horizon[selected] / CORRECTION_RAMP_S, 0.0, 1.0)[:, None]
 
 
 def _device_tensor(values: np.ndarray, device: torch.device) -> torch.Tensor:
@@ -408,7 +423,7 @@ def predict_recurrent_model(
                 training_result.model(batch.to(device)).cpu().numpy()
             )
     predicted_correction = training_result.standardizer.inverse_targets(
-        np.concatenate(normalized_predictions)
+        np.concatenate(normalized_predictions) * _correction_gate(dataset, selected)
     )
     result = dataset.metadata.loc[selected].reset_index(drop=True).copy()
     baseline_columns = [f"baseline_{name}" for name in SHARED_TARGET_NAMES]

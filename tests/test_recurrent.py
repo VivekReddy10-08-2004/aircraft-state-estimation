@@ -221,3 +221,21 @@ def test_early_stopping_patience_must_be_positive_integer() -> None:
     for patience in (0, -1, True, 1.5):
         with pytest.raises(ValueError, match="early_stopping_patience"):
             RecurrentTrainingConfig(early_stopping_patience=patience)  # type: ignore[arg-type]
+
+
+def test_zero_horizon_prediction_equals_dead_reckoning() -> None:
+    dataset = small_dataset()
+    dataset.metadata.loc[
+        dataset.metadata["partition"].eq("validation"), ["prediction_horizon_s"]
+    ] = [[0.0], [2.5]]
+    dataset.metadata["baseline_east_m"] = 7.0
+    training = train_recurrent_model(
+        dataset,
+        model_type="gru",
+        config=RecurrentTrainingConfig(hidden_size=8, batch_size=12, epochs=2),
+    )
+
+    predictions = predict_recurrent_model(dataset, training, partition="validation")
+
+    assert predictions.loc[0, "predicted_east_m"] == 7.0
+    assert predictions.loc[1, "predicted_east_m"] != 7.0
