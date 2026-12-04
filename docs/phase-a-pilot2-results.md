@@ -7,9 +7,9 @@ correctly, the results, and the limits on interpreting them.
 
 | Item | Value |
 | --- | --- |
-| Status | Complete. Segmentation and post-segmentation pool-cap issues resolved (sections 9 and 14). |
-| Runs | Original: 2026-12-01, 2 h 10 min 30 s; segmentation fix: 2026-12-02, 19 min 09 s; full-pool: 2026-12-02, 29 min 15 s |
-| Code | Original `59434b4`; segmentation fix `7168209`; full-pool `bb8c0f4` |
+| Status | Complete. Segmentation and post-segmentation pool-cap issues resolved (sections 9 and 14); zero-delay defect resolved (section 15). |
+| Runs | Original: 2026-12-01, 2 h 10 min 30 s; segmentation fix: 2026-12-02, 19 min 09 s; full-pool: 2026-12-02, 29 min 15 s; correction gate: 2026-12-03, 29 min 25 s |
+| Code | Original `59434b4`; segmentation fix `7168209`; full-pool `bb8c0f4`; correction gate `e5a3183` |
 | Data | one hour, partition `1673892000`, Northeast box |
 | Evaluated partition | `validation` (dataset role `development_only`) |
 | Scenario grid | 5 fixed delays × 4 packet-loss levels = 20 scenarios |
@@ -36,6 +36,7 @@ correctly, the results, and the limits on interpreting them.
 12. [Artifact inventory](#12-artifact-inventory)
 13. [Next steps](#13-next-steps)
 14. [Full-pool rerun and data scaling](#14-full-pool-rerun-and-data-scaling)
+15. [Resolved issue: zero-delay error](#15-resolved-issue-zero-delay-error)
 
 ---
 
@@ -94,7 +95,8 @@ resident memory, under the 16 GiB limit. Section 11 breaks the time down.
   (0 skipped observations in all 20 scenarios). Unit tests cover it.
 - **Recurrent models add error at short horizons.** At 0 s delay the correct
   correction to dead reckoning is zero, yet GRU/LSTM horizontal MAE is
-  11.1/6.0 m against DR's 0.0 m.
+  11.1/6.0 m against DR's 0.0 m. Resolved by the correction gate
+  (section 15); DR still leads at 2–5 s.
 - **Timings are not latency.** Per-estimator times are end-to-end batch
   times. GRU/LSTM times exclude the ~75 s of window building they depend on.
 - **Velocity and position frames.** Fixed in `59434b4` (section 10.3); runs
@@ -842,7 +844,7 @@ only.
    least from test); split validation by aircraft into selection and
    reporting parts.
 2. **Short-horizon recurrent error:** fix the recurrent models' unnecessary
-   correction at zero delay before Phase B.
+   correction at zero delay before Phase B. Done in `e5a3183` (section 15).
 3. **Phase E:** tune the EKF on validation, bootstrap confidence intervals by
    aircraft, and evaluate once on the frozen test set.
 
@@ -896,7 +898,7 @@ claim.
 
 The zero-delay defect remains: at 10% loss, DR is 1.3 m while the full-pool
 GRU/LSTM are 11.7/7.5 m. More data did not solve it; it must be addressed
-before Phase B.
+before Phase B. Section 15 resolves it.
 
 ### 14.4 Artifacts
 
@@ -908,3 +910,97 @@ before Phase B.
 
 The 100% `metrics.csv` SHA-256 is
 `29270dcf52ffe1e4afbf84ac07ee107f30316fc8dc81d99e5300654743aad28e`.
+
+---
+
+## 15. Resolved issue: zero-delay error
+
+### 15.1 Defect
+
+At zero prediction horizon the dead-reckoning (DR) baseline equals the newest
+observation, so the correct correction is exactly zero. The recurrent models
+nevertheless added error: in the full-pool run (section 14), at 0 s delay and
+10% loss, horizontal MAE was 11.7 m (GRU) and 7.5 m (LSTM) against DR's
+1.3 m. More training data did not reduce it.
+
+### 15.2 Fix (`e5a3183`)
+
+The network output is multiplied by a horizon gate before it is used as a
+correction to DR:
+
+```text
+correction = network_output × clip(h / 5 s, 0, 1)
+```
+
+where `h` is the window's `prediction_horizon_s`. The gate is applied
+identically in the training loss, the validation loss, and prediction. The
+target-scaling mean is fixed at zero, so a gated output of zero is a
+correction of zero metres; the output layer's bias absorbs any offset. The
+ramp, `CORRECTION_RAMP_S = 5.0`, is a module constant and was not tuned.
+
+A regression test asserts that a zero-horizon window predicts exactly the DR
+baseline and that a 2.5 s window does not.
+
+Checkpoints trained before `e5a3183` are gated on load and do not reproduce
+their original predictions.
+
+### 15.3 Rerun
+
+Same input, configuration, split, full training pool (1,321 trajectories),
+schedules, and seeds as the full-pool run; only the recurrent code changed.
+The working tree matched `e5a3183`, which was committed after the run.
+
+| Property | Full-pool (`bb8c0f4`) | Correction gate (`e5a3183`) |
+| --- | ---: | ---: |
+| Evaluation target digest | `7715c893317e…` | `7715c893317e…` (identical) |
+| GRU best epoch / epochs run | 13 / 18 | 13 / 18 |
+| GRU best validation MSE | 0.5032 | 0.4944 |
+| LSTM best epoch / epochs run | 15 / 20 | 13 / 18 |
+| LSTM best validation MSE | 0.4860 | 0.4908 |
+| GRU / LSTM training time | 308 s / 347 s | 330 s / 334 s |
+| External wall time | 29 min 15 s | 29 min 25 s |
+| Peak RSS (`/usr/bin/time`) | 8.32 GiB | 8.21 GiB |
+
+DR and EKF results are identical to the full-pool run.
+
+### 15.4 Results
+
+Horizontal error on common targets at 10% packet loss, in metres
+(`full-pool → gated`):
+
+| Delay | DR mean | EKF mean | GRU mean | LSTM mean | DR median | GRU median | LSTM median |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 s | 1.3 | 11.6 | 11.7 → **1.4** | 7.5 → **1.3** | 0.0 | 9.7 → **0.0** | 5.8 → **0.0** |
+| 2 s | 14.7 | 18.9 | 19.7 → 17.4 | 16.4 → 16.5 | 8.8 | 14.4 → 11.7 | 10.9 → 11.0 |
+| 5 s | 20.6 | 30.0 | 22.4 → 24.1 | 21.1 → 22.6 | 11.5 | 15.7 → 17.3 | 14.6 → 15.8 |
+| 10 s | 38.0 | 55.9 | 33.3 → 34.0 | 33.3 → 32.9 | 17.0 | 21.6 → 22.6 | 21.7 → 21.4 |
+| 15 s | 65.2 | 90.7 | 54.6 → 54.8 | 55.2 → 54.3 | 24.4 | 31.0 → 31.2 | 31.7 → 30.7 |
+
+At 0% loss and 0 s delay both gated models score exactly 0.0 m in mean,
+median, and p95, matching DR. At 15 s and 10% loss, p95 is 194.6 → 192.9 m
+(GRU) and 192.6 → 192.6 m (LSTM), against 330.3 m for DR.
+
+### 15.5 Interpretation
+
+- **Resolved:** at 0 s the recurrent models now equal DR.
+- **Preserved:** at 10–15 s, mean, median, and p95 change by less than 1 m;
+  the recurrent advantage over DR in mean and tail error is unchanged.
+- **Improved:** GRU mean error at 2 s fell by 2.3 m.
+- **Regressed:** mean error at 5 s rose by about 1.5 m for both models. The
+  GRU's 5 s error varied by a similar amount across the 25/50/100% scaling
+  runs (22.1–23.7 m), so with one seed this change cannot be distinguished
+  from run-to-run variation.
+- **Open:** DR still has the lowest mean error at 2–5 s and the lowest median
+  at every delay. The gate prevents unnecessary corrections at zero horizon;
+  it does not make the models better than DR where DR is already accurate.
+  Tuning the ramp on validation, or a multi-seed comparison, would address
+  this.
+
+### 15.6 Artifacts
+
+| Item | Value |
+| --- | --- |
+| Directory | `artifacts/comparison/pilot2-2023-01-16T18-northeast-horizon-gate/` |
+| `run-report.json` SHA-256 | `85db18aaa6b5e455749c5858fe1ae61ecbfc934b8031374baf2f8fd20446d2e8` |
+| `metrics.csv` SHA-256 | `2fa7f22a89ffb93512d8c3d0f6f2270dfdd2e10876c3bfa488ad0360d44c625f` |
+| Command | `/usr/bin/time -v uv run compare-estimators --config configs/comparison-pilot2-1hz.yaml --output-dir artifacts/comparison/pilot2-2023-01-16T18-northeast-horizon-gate` |
