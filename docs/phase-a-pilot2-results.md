@@ -7,9 +7,9 @@ correctly, the results, and the limits on interpreting them.
 
 | Item | Value |
 | --- | --- |
-| Status | Complete. Segmentation and post-segmentation pool-cap issues resolved (sections 9 and 14); zero-delay defect resolved (section 15). |
-| Runs | Original: 2026-12-01, 2 h 10 min 30 s; segmentation fix: 2026-12-02, 19 min 09 s; full-pool: 2026-12-02, 29 min 15 s; correction gate: 2026-12-03, 29 min 25 s |
-| Code | Original `59434b4`; segmentation fix `7168209`; full-pool `bb8c0f4`; correction gate `e5a3183` |
+| Status | Complete. Segmentation and post-segmentation pool-cap issues resolved (sections 9 and 14); zero-delay defect resolved (section 15); selection/reporting overlap resolved (section 16). |
+| Runs | Original: 2026-12-01, 2 h 10 min 30 s; segmentation fix: 2026-12-02, 19 min 09 s; full-pool: 2026-12-02, 29 min 15 s; correction gate: 2026-12-03, 29 min 25 s; reporting split: 2026-12-03, 56 min 58 s |
+| Code | Original `59434b4`; segmentation fix `7168209`; full-pool `bb8c0f4`; correction gate `e5a3183`; reporting split `effebca` |
 | Data | one hour, partition `1673892000`, Northeast box |
 | Evaluated partition | `validation` (dataset role `development_only`) |
 | Scenario grid | 5 fixed delays × 4 packet-loss levels = 20 scenarios |
@@ -37,6 +37,7 @@ correctly, the results, and the limits on interpreting them.
 13. [Next steps](#13-next-steps)
 14. [Full-pool rerun and data scaling](#14-full-pool-rerun-and-data-scaling)
 15. [Resolved issue: zero-delay error](#15-resolved-issue-zero-delay-error)
+16. [Resolved issue: selection/reporting overlap](#16-resolved-issue-selectionreporting-overlap)
 
 ---
 
@@ -62,7 +63,8 @@ trajectories. After segmentation repair, the capped rerun used 91 of 348
 so selection and reporting now overlap completely. This is acceptable only
 for this development pipeline and scaling check. Phase B must split
 validation by aircraft into disjoint selection and reporting parts before
-model comparisons are treated as results.
+model comparisons are treated as results. **Resolved in `effebca`
+(section 16):** checkpoints are now selected and scored on disjoint aircraft.
 
 ### 1.3 `development_only` is a label, not an exclusion
 
@@ -842,7 +844,7 @@ only.
 
 1. **Phase B:** exclude hour `2023-01-16T18` from the final dataset (or at
    least from test); split validation by aircraft into selection and
-   reporting parts.
+   reporting parts. The split is done in `effebca` (section 16).
 2. **Short-horizon recurrent error:** fix the recurrent models' unnecessary
    correction at zero delay before Phase B. Done in `e5a3183` (section 15).
 3. **Phase E:** tune the EKF on validation, bootstrap confidence intervals by
@@ -1004,3 +1006,76 @@ median, and p95, matching DR. At 15 s and 10% loss, p95 is 194.6 → 192.9 m
 | `run-report.json` SHA-256 | `85db18aaa6b5e455749c5858fe1ae61ecbfc934b8031374baf2f8fd20446d2e8` |
 | `metrics.csv` SHA-256 | `2fa7f22a89ffb93512d8c3d0f6f2270dfdd2e10876c3bfa488ad0360d44c625f` |
 | Command | `/usr/bin/time -v uv run compare-estimators --config configs/comparison-pilot2-1hz.yaml --output-dir artifacts/comparison/pilot2-2023-01-16T18-northeast-horizon-gate` |
+
+---
+
+## 16. Resolved issue: selection/reporting overlap
+
+### 16.1 Change (`effebca`)
+
+After the aircraft split, half of the validation aircraft, chosen with the
+split seed (42), move to a new `reporting` partition:
+
+- `validation` aircraft: checkpoint selection and early stopping only;
+- `reporting` aircraft: scored metrics only.
+
+The runner evaluates only `reporting` (or `train` for diagnostics); `validation`
+and `test` are rejected. It aborts if a `test` or `reporting` window enters the
+training mixture. The split is recorded in `prepared/split-manifest.parquet`.
+
+### 16.2 Split
+
+| Partition | Aircraft | Eligible trajectories | Role |
+| --- | ---: | ---: | --- |
+| train | 705 | 1,321 | fitting |
+| validation | 76 | 153 | checkpoint selection |
+| reporting | 77 | 195 | evaluation |
+| test | 149 | 289 | held out |
+
+No aircraft appears in both `validation` and `reporting`. Aircraft counts are
+from the split manifest; the run report counts 75 validation aircraft because
+it excludes aircraft with only short trajectories.
+
+### 16.3 Run
+
+| Property | Value |
+| --- | ---: |
+| Evaluation targets | 76,478 |
+| GRU best epoch / epochs run / validation MSE | 7 / 12 / 0.4829 |
+| LSTM best epoch / epochs run / validation MSE | 22 / 25 / 0.4483 |
+| GRU / LSTM training time | 378 s / 784 s |
+| Wall time | 56 min 58 s |
+| Peak RSS | 6.72 GiB |
+
+Wall time roughly doubled because an unrelated process was occupying about
+31 CPU cores during the run; this does not affect the results. Validation MSE
+is computed on fewer aircraft than in earlier runs and is not comparable.
+
+### 16.4 Results
+
+Horizontal error on common reporting targets at 10% packet loss, in metres:
+
+| Delay | DR mean | EKF mean | GRU mean | LSTM mean | DR median | GRU median | LSTM median |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 s | **1.3** | 11.4 | 1.4 | 1.4 | 0.0 | 0.0 | 0.0 |
+| 2 s | **14.7** | 18.5 | 17.3 | 16.3 | **8.5** | 11.2 | 10.6 |
+| 5 s | **20.2** | 29.1 | 24.4 | 21.8 | **11.1** | 17.4 | 15.5 |
+| 10 s | 37.2 | 54.4 | 34.5 | **32.3** | **16.8** | 22.7 | 20.8 |
+| 15 s | 63.7 | 88.2 | 54.8 | **53.4** | **24.5** | 30.8 | 30.8 |
+
+At 15 s, p95 is 317.0 m (DR), 193.3 m (GRU), and 183.0 m (LSTM).
+
+These are the first Phase A numbers in which no scored aircraft influenced
+checkpoint selection. The conclusions are unchanged: DR leads through 5 s and
+on median error at every delay; the recurrent models lead on mean and tail
+error at 10–15 s; the untuned EKF is last. The scored set is about half the
+earlier validation set, so values differ slightly from sections 14–15.
+
+### 16.5 Artifacts
+
+| Item | Value |
+| --- | --- |
+| Directory | `artifacts/comparison/pilot2-2023-01-16T18-northeast-reporting-split/` |
+| `run-report.json` SHA-256 | `616be895efbfe1c005c2f02ce32aef06ae9a7fc3cd51da7d7ecb0e10dd8ce8b2` |
+| `metrics.csv` SHA-256 | `e0f0b08437fa5d4fb4426db0212a55a86b7c62065e59bf2ad9296a7af52c9482` |
+| Command | `/usr/bin/time -v uv run compare-estimators --config configs/comparison-pilot2-1hz.yaml --output-dir artifacts/comparison/pilot2-2023-01-16T18-northeast-reporting-split` |
