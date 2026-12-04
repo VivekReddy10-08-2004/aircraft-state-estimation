@@ -56,6 +56,8 @@ from aircraft_state_estimation.models import (
 
 _Task = TypeVar("_Task")
 _Result = TypeVar("_Result")
+# Validation aircraft select checkpoints; reporting aircraft are scored.
+EVALUATION_PARTITIONS = frozenset({"train", "reporting"})
 
 
 @dataclass(frozen=True)
@@ -148,9 +150,9 @@ def load_comparison_config(path: Path) -> ComparisonConfig:
     )
     evaluation = _mapping(raw.get("evaluation", {}), "evaluation")
     _reject_unknown(evaluation, {"partition", "dataset_role"}, "evaluation")
-    evaluation_partition = str(evaluation.get("partition", "validation"))
-    if evaluation_partition not in {"train", "validation"}:
-        raise ValueError("Phase A evaluation partition must be train or validation")
+    evaluation_partition = str(evaluation.get("partition", "reporting"))
+    if evaluation_partition not in EVALUATION_PARTITIONS:
+        raise ValueError("Phase A evaluation partition must be train or reporting")
     dataset_role = str(evaluation.get("dataset_role", "development_only"))
     if dataset_role != "development_only":
         raise ValueError("Phase A input must be declared development_only")
@@ -181,8 +183,11 @@ def run_comparison(
     config: ComparisonConfig, *, overwrite: bool = False
 ) -> dict[str, Any]:
     """Run the Phase A comparison and return its auditable report."""
-    if config.evaluation_partition not in {"train", "validation"}:
-        raise ValueError("Phase A cannot evaluate the test partition")
+    if config.evaluation_partition not in EVALUATION_PARTITIONS:
+        raise ValueError(
+            "Phase A evaluates only train or reporting; validation selects "
+            "checkpoints and test is held out"
+        )
     if config.dataset_role != "development_only":
         raise ValueError("Phase A input must be declared development_only")
     _unit_fraction(
@@ -209,7 +214,10 @@ def run_comparison(
     projected = add_local_enu_coordinates(
         observations, altitude_column="model_altitude_m"
     )
-    split_manifest = create_split_manifest(trajectory_summary, config=config.split)
+    split_manifest = _split_validation_aircraft(
+        create_split_manifest(trajectory_summary, config=config.split),
+        random_seed=config.split.random_seed,
+    )
     projected = projected.merge(
         split_manifest[["trajectory_id", "partition"]],
         on="trajectory_id",
@@ -237,8 +245,8 @@ def run_comparison(
         scenarios=training_scenarios,
         config=config,
     )
-    if mixture.metadata["partition"].eq("test").any():
-        raise AssertionError("Recurrent mixture contains test-partition windows")
+    if mixture.metadata["partition"].isin(["test", "reporting"]).any():
+        raise AssertionError("Recurrent mixture contains test or reporting windows")
 
     model_results = {}
     training_report: dict[str, Any] = {}
@@ -352,6 +360,25 @@ def run_comparison(
         json.dumps(report, indent=2, sort_keys=True, default=_json_default) + "\n"
     )
     return report
+
+
+def _split_validation_aircraft(
+    manifest: pd.DataFrame, *, random_seed: int
+) -> pd.DataFrame:
+    """Move half the validation aircraft to a reporting partition.
+
+    Checkpoint selection uses the remaining validation aircraft, so reported
+    metrics never come from the data that chose the checkpoint.
+    """
+    validation = manifest["partition"].eq("validation")
+    aircraft = np.array(sorted(manifest.loc[validation, "icao24"].unique()))
+    if len(aircraft) < 2:
+        raise ValueError("Validation needs at least two aircraft to split")
+    np.random.default_rng(random_seed).shuffle(aircraft)
+    reporting = manifest["icao24"].isin(aircraft[len(aircraft) // 2 :])
+    manifest = manifest.copy()
+    manifest.loc[validation & reporting, "partition"] = "reporting"
+    return manifest
 
 
 def _build_training_mixture(

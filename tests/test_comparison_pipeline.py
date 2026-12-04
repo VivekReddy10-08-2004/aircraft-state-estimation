@@ -30,7 +30,7 @@ def test_pilot_config_is_training_ready() -> None:
         Path(__file__).parents[1] / "configs/comparison-pilot2-1hz.yaml"
     )
 
-    assert config.evaluation_partition == "validation"
+    assert config.evaluation_partition == "reporting"
     assert config.dataset_role == "development_only"
     assert config.recurrent.batch_size == 256
     assert config.recurrent.epochs >= 20
@@ -102,14 +102,14 @@ def test_comparison_runner_smoke_test(tmp_path: Path) -> None:
         evaluation_seed_base=200,
         training_windows_per_scenario=2,
         validation_windows_per_scenario=1,
-        evaluation_partition="validation",
+        evaluation_partition="reporting",
         dataset_role="development_only",
     )
 
     report = run_comparison(config)
 
     assert report["evaluation_target_count"] > 0
-    assert report["evaluation_partition"] == "validation"
+    assert report["evaluation_partition"] == "reporting"
     assert report["dataset_role"] == "development_only"
     assert report["peak_memory_bytes"] > 0
     assert len(report["scenarios"]) == 1
@@ -119,6 +119,11 @@ def test_comparison_runner_smoke_test(tmp_path: Path) -> None:
         "gru",
         "lstm",
     }
+    manifest = pd.read_parquet(output / "prepared" / "split-manifest.parquet")
+    by_partition = manifest.groupby("partition")["icao24"].agg(set)
+    assert by_partition["validation"] and by_partition["reporting"]
+    assert not by_partition["validation"] & by_partition["reporting"]
+    assert report["split_aircraft"]["reporting"] == len(by_partition["reporting"])
     assert (output / "run-report.json").is_file()
     assert (output / "models" / "gru.pt").is_file()
     assert (output / "metrics.csv").is_file()
@@ -134,14 +139,15 @@ def test_comparison_runner_smoke_test(tmp_path: Path) -> None:
         details["scoring_target_count"] for details in scenario["models"].values()
     } == {scenario["common_scoring_target_count"]}
 
-    with pytest.raises(ValueError, match="cannot evaluate the test partition"):
-        run_comparison(
-            replace(
-                config,
-                output_dir=tmp_path / "forbidden-test-evaluation",
-                evaluation_partition="test",
+    for forbidden in ("test", "validation"):
+        with pytest.raises(ValueError, match="evaluates only train or reporting"):
+            run_comparison(
+                replace(
+                    config,
+                    output_dir=tmp_path / f"forbidden-{forbidden}-evaluation",
+                    evaluation_partition=forbidden,
+                )
             )
-        )
 
 
 def test_training_trajectory_fractions_are_nested_and_keep_full_validation() -> None:
@@ -213,7 +219,7 @@ def test_parallel_scenarios_match_serial_run(tmp_path: Path) -> None:
         evaluation_seed_base=200,
         training_windows_per_scenario=2,
         validation_windows_per_scenario=1,
-        evaluation_partition="validation",
+        evaluation_partition="reporting",
         dataset_role="development_only",
         workers=1,
     )

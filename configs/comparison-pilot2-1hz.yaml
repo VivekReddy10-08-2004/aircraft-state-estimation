@@ -40,8 +40,10 @@ mixture:
   validation_windows_per_scenario: 10000
   training_trajectory_fraction: 1.0
 
+# Half the validation aircraft (split seed) become `reporting`; the other
+# half select checkpoints, so scored data never chose a checkpoint.
 evaluation:
-  partition: validation
+  partition: reporting
   dataset_role: development_only
 
 # Scenario workers for CPU stages (schedules, windows, dead reckoning, EKF).
