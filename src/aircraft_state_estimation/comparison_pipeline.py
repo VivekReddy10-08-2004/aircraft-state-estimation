@@ -202,6 +202,7 @@ def run_comparison(
         shutil.rmtree(config.output_dir)
     config.output_dir.mkdir(parents=True)
     started = perf_counter()
+    stage_started = started
     _WORKER_PEAK_RSS_BYTES[0] = 0
 
     cleaned, ingestion_manifest = load_ingestion_output(config.ingestion_output)
@@ -232,6 +233,8 @@ def run_comparison(
         trajectory_summary,
         split_manifest,
     )
+    preparation_elapsed = perf_counter() - stage_started
+    stage_started = perf_counter()
 
     training_scenarios = _scenario_grid(config, seed_base=config.training_seed_base)
     evaluation_scenarios = _scenario_grid(config, seed_base=config.evaluation_seed_base)
@@ -247,6 +250,8 @@ def run_comparison(
     )
     if mixture.metadata["partition"].isin(["test", "reporting"]).any():
         raise AssertionError("Recurrent mixture contains test or reporting windows")
+    training_mixture_elapsed = perf_counter() - stage_started
+    stage_started = perf_counter()
 
     model_results = {}
     training_report: dict[str, Any] = {}
@@ -272,6 +277,8 @@ def run_comparison(
             "elapsed_s": perf_counter() - train_started,
             "checkpoint": str(checkpoint.relative_to(config.output_dir)),
         }
+    recurrent_training_elapsed = perf_counter() - stage_started
+    stage_started = perf_counter()
 
     evaluation = projected.loc[
         projected["partition"].eq(config.evaluation_partition)
@@ -322,6 +329,7 @@ def run_comparison(
         pd.concat(metric_frames, ignore_index=True) if metric_frames else pd.DataFrame()
     )
     metrics.to_csv(config.output_dir / "metrics.csv", index=False)
+    evaluation_elapsed = perf_counter() - stage_started
     report: dict[str, Any] = {
         "schema_version": "1.0.0",
         "ingestion_run_id": ingestion_manifest.get("run_id"),
@@ -351,6 +359,12 @@ def run_comparison(
         "evaluation_target_key_sha256": target_key_digest,
         "scenarios": scenario_reports,
         "configuration": _config_to_dict(config),
+        "stage_elapsed_s": {
+            "preparation": preparation_elapsed,
+            "training_mixture": training_mixture_elapsed,
+            "recurrent_training": recurrent_training_elapsed,
+            "evaluation": evaluation_elapsed,
+        },
         "elapsed_s": perf_counter() - started,
         "peak_memory_bytes": _peak_memory_bytes(),
         "peak_worker_memory_bytes": _WORKER_PEAK_RSS_BYTES[0],

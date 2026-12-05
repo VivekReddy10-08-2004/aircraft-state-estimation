@@ -112,6 +112,14 @@ def test_comparison_runner_smoke_test(tmp_path: Path) -> None:
     assert report["evaluation_partition"] == "reporting"
     assert report["dataset_role"] == "development_only"
     assert report["peak_memory_bytes"] > 0
+    assert set(report["stage_elapsed_s"]) == {
+        "preparation",
+        "training_mixture",
+        "recurrent_training",
+        "evaluation",
+    }
+    assert all(elapsed > 0 for elapsed in report["stage_elapsed_s"].values())
+    assert sum(report["stage_elapsed_s"].values()) <= report["elapsed_s"]
     assert len(report["scenarios"]) == 1
     assert set(report["scenarios"][0]["models"]) == {
         "dead_reckoning",
