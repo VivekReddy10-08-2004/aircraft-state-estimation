@@ -3,12 +3,12 @@
 This plan fixes which OpenSky hours are collected and which split each belongs
 to, before any data beyond the pilot is downloaded. Once approved, the block
 schedule in section 5 is the split manifest of record. It is frozen before any
-EKF tuning or neural training on the new data (section 9).
+EKF tuning or neural training on the new data (section 10).
 
 | Item | Value |
 | --- | --- |
-| Status | Draft, awaiting review |
-| Total budget | 66 hours in 22 blocks of 3 contiguous hours |
+| Status | Reviewed; fixed for Phase C implementation |
+| Total budget | 84 hours in 28 blocks of 3 contiguous hours |
 | Per extractor run | at most one block (3 hours) |
 | Years | 2023–2024 |
 | Regions | Northeast (all splits); Great Lakes (test only) |
@@ -25,7 +25,7 @@ The budget and design follow from the pilot results
 | --- | --- |
 | One Northeast hour yields 1,227,475 cleaned rows and 1,321 training trajectories | Volume per hour is large; diversity, not row count, is the constraint |
 | Mean 15 s error kept falling from 50% to 100% of trajectories (GRU 56.1 → 54.6 m, LSTM 57.3 → 55.2 m) | More trajectories from more conditions are expected to help |
-| One hour costs about 3 min of query time and 95 MB of Parquet | 66 hours cost about 3.5 h of sequential queries and about 6.3 GB |
+| One hour costs about 3 min of query time and 95 MB of Parquet | 84 hours cost about 4.5 h of sequential queries and about 8.0 GB before prepared and prediction artifacts |
 | One hour peaks at 6.7–8.3 GiB in the comparison runner | The runner cannot load many hours at once (section 8) |
 | Trino returned data for Jan/Apr/Jul/Oct 2023 and Jan 2024; 2018–2022 returned nothing | Only 2023–2024 is eligible; other months must be confirmed on extraction |
 
@@ -37,9 +37,9 @@ The budget and design follow from the pilot results
 | --- | --- | ---: | ---: |
 | train | Northeast | 12 | 36 |
 | validation | Northeast | 4 | 12 |
-| test | Northeast | 4 | 12 |
-| test | Great Lakes | 2 | 6 |
-| **Total** | | **22** | **66** |
+| test | Northeast | 8 | 24 |
+| test | Great Lakes | 4 | 12 |
+| **Total** | | **28** | **84** |
 
 Blocks are 3 contiguous hours, so fewer tracks are cut at boundaries than with
 isolated hours. A block is never extended, merged with another block, or
@@ -55,10 +55,11 @@ split across splits.
 | Great Lakes | 39.0–45.5° N | 90.0–80.0° W | test only |
 
 Both boxes are 6.5° × 10°; this plan sets that as the region size cap used by
-the Phase C extractor. The Great Lakes box covers
-busy airspace (Chicago, Detroit) of comparable density and does not overlap
-the Northeast box. It contributes zero training or validation rows, so it
-measures generalization to unseen airspace.
+the Phase C extractor. The Great Lakes box covers busy airspace (Chicago,
+Detroit) of comparable density and does not overlap the Northeast box. It
+contributes zero training or validation rows. It is a robustness check for a
+mild airspace shift, not evidence for a general Great Lakes regional finding.
+The primary claim uses only the eight Northeast test blocks.
 
 ---
 
@@ -131,6 +132,10 @@ A 4, B 3, C 3, D 2.
 | S2 | 2024-02-10 | Sat | A | 1707566400 |
 | S3 | 2024-03-05 | Tue | C | 1709672400 |
 | S4 | 2024-03-24 | Sun | D | 1711249200 |
+| S5 | 2024-01-30 | Tue | A | 1706616000 |
+| S6 | 2024-02-24 | Sat | B | 1708794000 |
+| S7 | 2024-03-10 | Sun | C | 1710104400 |
+| S8 | 2024-03-19 | Tue | D | 1710817200 |
 
 ### Test (Great Lakes, held-out region)
 
@@ -138,8 +143,15 @@ A 4, B 3, C 3, D 2.
 | ---: | --- | --- | --- | ---: |
 | H1 | 2024-01-24 | Wed | B | 1706115600 |
 | H2 | 2024-03-16 | Sat | C | 1710622800 |
+| H3 | 2024-02-03 | Sat | A | 1706961600 |
+| H4 | 2024-03-12 | Tue | D | 1710212400 |
 
-Validation and test each cover every slot once, with weekdays and weekends.
+The Northeast test set has one weekday and one weekend block in every slot.
+The Great Lakes check covers every slot once and includes two weekdays and two
+weekends. S5–S8 and H3–H4 were chosen only to fill those missing calendar
+cells while spreading dates across January–March; no telemetry from those
+dates was inspected. All six avoid the known gaps in section 4.
+
 T4, T8 and V1 contain the 18:00 UTC hour of the existing seasonal configs
 (`configs/trino-northeast-2023-*.yaml`).
 
@@ -152,15 +164,30 @@ T4, T8 and V1 contain the 18:00 UTC hour of the existing seasonal configs
    precede test dates (Jan–Mar 2024).
 2. **No split inside a date.** Because no date is shared, no
    (aircraft, date) pair can appear in two splits.
-3. **Validation selection and reporting.** Within the validation blocks,
-   aircraft are divided 50/50 into `validation` (checkpoint selection) and
-   `reporting` (scored), as in Phase A (`effebca`).
+3. **Validation selection and reporting.** Across all validation blocks,
+   unique aircraft are divided 50/50 into `validation` (EKF tuning and
+   checkpoint selection) and `reporting` (development metrics), as in Phase
+   A (`effebca`). One aircraft cannot have both roles, even if it appears in
+   more than one validation block.
 4. **Segmentation stays within a block.** Trajectories never span two blocks.
 5. **Known overlap.** The same aircraft (same `icao24`) can appear on train
    and test dates. This is accepted: the split separates days and airspace,
    not airframes. The methodology must state it.
-6. **Pilot.** The pilot hour is excluded from every split. Pilot aircraft are
-   not excluded, since aircraft recur across dates by design (rule 5).
+6. **Pilot.** The pilot date is excluded from every split. Pilot aircraft
+   remain eligible because cross-date aircraft overlap is accepted by rule 5.
+   Test results excluding those aircraft are a pre-registered sensitivity
+   analysis, not the primary sample.
+
+### Test-aircraft sample
+
+Every test block must have at least 150 eligible aircraft after preparation.
+Exactly 150 are sampled without replacement from sorted unique `icao24`
+values. The random seed is the first eight bytes of SHA-256 over
+`"<sampling seed>:<block ID>"`, interpreted as an unsigned integer. The
+sampling seed is 42. A selected aircraft contributes all of its trajectories
+in that block, and the saved membership list is reused for every scenario,
+estimator, and neural training seed. A block with fewer than 150 eligible
+aircraft follows the substitution rule before any estimator is run.
 
 ---
 
@@ -180,56 +207,159 @@ reason, before the replacement is extracted.
 The Phase A runner holds one hour in memory and peaks at 6.7–8.3 GiB. Before
 Phase E, the pipeline must process the data block by block:
 
-1. **Observations per block.** Segmentation, repeated-position reduction,
-   and ENU projection run on one block at a time and are written to disk.
-2. **Training mixture by sampling.** Each block contributes windows to the
-   training mixture by reservoir sampling, with a quota proportional to its
-   eligible rows. The total window budget stays fixed (currently 50,000 train
-   and 10,000 validation windows per scenario), so training memory does not
-   grow with the number of blocks.
-3. **Evaluation per block.** Each estimator runs on one block at a time;
-   predictions are written per block and metrics are aggregated from disk.
-4. **Memory gate.** The first block processed must peak below 12 GiB, leaving
-   headroom under the 16 GiB limit. If it does not, blocks shrink to 2 hours
-   and the budget table is amended before further collection.
+1. **Tracked block manifest.** `configs/blocks.yaml` mirrors section 5 with
+   one strict entry per block: ID, split, region, and first UTC hour. It is the
+   machine-readable source for every later command.
+2. **Extraction checkpoints by hour.** A block opens one authenticated Trino
+   connection and issues the adapter's existing single-partition query for
+   each of its three hours, sequentially. Each normalized hour is written and
+   checksummed before the next query. The current adapter's range loop fetches
+   sequentially but retains all raw frames until the range completes, so Phase
+   C must expose that loop as a per-hour iterator; it must not add a second SQL
+   builder. A rerun skips only checksum-valid completed hours.
+3. **Observations per block.** The three completed hours are segmented,
+   reduced, and projected together so trajectories may cross hour boundaries
+   but never block boundaries. Prepared output goes to
+   `prepared/<block ID>/` with the code commit, config hash, input hashes,
+   counts, and peak memory.
+4. **Manifest-assigned partitions.** Train, validation, and test come from the
+   block manifest, not fraction-based splitting. Validation aircraft are
+   divided globally as specified in rule 6.3.
+5. **Fixed training budget.** Blocks contribute reservoir-sampled windows in
+   proportion to eligible rows, with the block quotas and realized counts
+   recorded. The total stays at 50,000 training and 10,000 validation windows
+   per scenario. No test or reporting window may enter fitting or checkpoint
+   selection.
+6. **Evaluation per block.** The saved 150-aircraft membership is applied
+   before causal windows are built. Estimators run one block at a time and
+   predictions are written per block; aggregation reads those files from disk.
+
+### Pilot reproduction and resource gates
+
+Before collection, the pilot hour is represented as one development block.
+Its block path must reproduce the current Phase A target keys and metrics for
+the same checkpoints and schedules.
+
+Then extract and prepare T1:
+
+- peak RSS must remain below 12 GiB; otherwise amend this plan to 2-hour blocks
+  before collecting T2;
+- record extraction and preparation wall times;
+- extrapolate raw, prepared, schedule, checkpoint, and prediction storage to
+  all 28 blocks, and require that projected total plus 20% headroom is free.
+
+The comparison runner now records preparation, training-mixture, recurrent
+training, and evaluation stage times. Before estimating Phase E duration,
+rerun `configs/comparison-pilot2-1hz.yaml` with the machine otherwise idle
+under `/usr/bin/time -v`. In the current code,
+`window_build_elapsed_s` is measured after filtering to the configured
+evaluation partition, so it covers only evaluated aircraft.
 
 ---
 
-## 9. Collection order and test access
+## 9. Pre-registered analysis
+
+### Primary scenario and estimand
+
+The primary scenario is **15 s fixed simulated delay with 10% independent
+packet loss**. It represents the longest "several seconds" delay in the fixed
+proposal grid and directly tests the question about longer delays. It was
+fixed before test extraction. Natural OpenSky `position_age_s` is not used
+to choose this value: it is source-update age, not simulated network delay
+(the pilot median is 0.427 s).
+
+GRU and LSTM are each trained with seeds 42, 43, and 44. Degradation schedules
+and test-aircraft samples are fixed across seeds and estimators. On the common
+targets predicted by all compared estimators:
+
+1. compute mean horizontal error for each sampled aircraft;
+2. average those aircraft means to obtain one equally weighted block mean;
+3. average the three seed-specific block means for each recurrent
+   architecture;
+4. define paired block differences for each recurrent architecture against DR
+   and against the tuned EKF separately.
+
+This yields eight Northeast block differences for each of four pre-registered
+contrasts (GRU−DR, GRU−EKF, LSTM−DR, and LSTM−EKF). Report each contrast's mean
+and a Bonferroni-adjusted 98.75% two-sided t-interval (four contrasts, family
+alpha 0.05), plus every raw block value. An architecture passes only when both
+of its intervals have upper endpoints below zero and both mean gains exceed
+its seed spread. Seed spread is the range of the three seed-level errors after
+each seed has been averaged across the same eight blocks. The project succeeds
+on accuracy if at least one recurrent architecture passes; failure to pass is
+a valid result. Accuracy and measured computational cost are reported
+separately rather than collapsed into an arbitrary combined score.
+
+### Secondary results
+
+Report without pass/fail claims:
+
+- the same paired analysis at 10 s and 10% loss;
+- mean, RMSE, median, and p95 error for every delay/loss scenario;
+- separate contrasts against DR and tuned EKF;
+- each neural seed, coverage, vertical and velocity errors;
+- straight, turn, climb, and descent strata;
+- per-slot results and results excluding pilot-aircraft ICAO24 values;
+- all four Great Lakes blocks as a mild region-shift robustness check;
+- scalar CPU/GPU latency, batch throughput, parameter count, and peak memory
+  under documented hardware and synchronization conditions.
+
+The eight dates, not aircraft rows or neural seeds, are the uncertainty units.
+With only eight blocks, the interval describes this fixed calendar sample; it
+does not establish population-wide regional performance.
+
+---
+
+## 10. Collection, freeze, and test access
 
 1. Collect train blocks, then validation blocks, then test blocks.
-2. For test blocks, only per-hour quality reports are read during collection
-   (row counts, cadence, staleness, flag counts). No estimator is run on test
-   data before Phase E.
-3. The block schedule, including any substitutions, is frozen before the
-   first EKF tuning run or neural training run on the new data. After that,
-   changing it requires restarting tuning and training.
+2. During test collection, inspect only predefined quality fields, prepared
+   eligible-aircraft counts, checksums, and saved sample membership. Do not
+   run an estimator or inspect an error metric.
+3. Apply section 7 substitutions and record them before extracting a
+   replacement.
+4. Tag a commit containing the final block manifest, sampling rule, analysis
+   plan, and configs before the first EKF tuning or neural training run.
+   Changing any frozen item restarts tuning and training.
+5. Tune the EKF and select three-seed recurrent checkpoints on validation
+   aircraft only; development scores use reporting aircraft only.
+6. Evaluate all 12 test blocks once from the tagged commit, then hash and
+   report the outputs under section 9.
 
 ---
 
-## 10. Review checks
+## 11. Review checks
 
 | Check | Result |
 | --- | --- |
-| No date assigned to two splits | pass: 22 distinct dates |
+| No date assigned to two splits | pass: 28 distinct dates |
 | No (aircraft, date) pair in two splits | pass by construction (rule 6.2) |
 | Held-out region has zero train or validation rows | pass: Great Lakes blocks are test only |
 | All dates are UTC dates; each block within one date | pass |
-| No block overlaps a known data gap or the pilot date | pass: all 22 blocks checked |
+| No block overlaps a known data gap or the pilot date | pass: all 28 blocks checked |
+| Test calendar cells are balanced | pass: Northeast has weekday/weekend in A/B/C/D; Great Lakes covers A/B/C/D |
+| Primary analysis is fixed before test extraction | pass: section 9 fixes scenario, seeds, units, contrasts, interval, and success rule |
 | Trajectories segmented within a block | required of the pipeline (section 8) |
 
 ---
 
-## 11. Open points for review
+## 12. Remaining operational measurements
 
-1. **Budget size.** 66 hours is a first allocation. If the first training
-   runs show continued gains from more data, extra train blocks can be added
-   only before the freeze (section 9).
-2. **Month availability.** Trino data is confirmed only for Jan/Apr/Jul/Oct
-   2023 and Jan 2024. Other months are expected to work but are untested;
-   empty blocks follow the substitution rule.
-3. **Test season.** Test is winter–early spring 2024. Training covers
-   February 2023 for winter conditions but no December or January.
-4. **Pilot aircraft.** Rule 6.6 keeps pilot aircraft eligible for test. The
-   alternative, excluding them, would remove a large share of recurring
-   airline aircraft.
+These do not reopen the sampling or analysis design:
+
+1. **Month availability.** Trino data is confirmed only for Jan/Apr/Jul/Oct
+   2023 and Jan 2024. Other months remain untested; empty or rejected blocks
+   follow the pre-registered substitution rule.
+2. **Clean timing baseline.** The current runner must be rerun idle after the
+   stage-timing change, under `/usr/bin/time -v`, before Phase E runtime is
+   estimated.
+3. **Later-stage cost.** EKF tuning and three-seed multi-block training times
+   are measured on validation and training data, respectively, without test
+   access.
+4. **OAuth longevity.** The extractor must prove that one authenticated
+   connection survives a three-hour block, or stop with a resumable hourly
+   checkpoint when reauthentication is required.
+
+The fixed test season is winter to early spring 2024. Training includes
+February 2023 winter conditions but not December or January; this remains a
+stated limitation, not a reason to alter the test set after collection.

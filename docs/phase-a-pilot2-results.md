@@ -69,11 +69,14 @@ model comparisons are treated as results. **Resolved in `effebca`
 ### 1.3 `development_only` is a label, not an exclusion
 
 The configuration declares this hour `development_only`, and the runner
-refuses `test` as the evaluation partition. Nothing yet prevents hour
-`2023-01-16T18` from entering the final dataset. **Phase B must exclude this
-hour (and its aircraft from the final test set).** The test partition of this
-hour was evaluated once, for one scenario, during the first smoke run
-(section 10.1), before the D7 fix.
+refuses `test` as the evaluation partition. Nothing in the runner itself
+prevents hour `2023-01-16T18` from entering a later dataset. **Resolved in the
+Phase B sampling plan:** the entire pilot date is excluded from every final
+split. Aircraft seen in the pilot remain eligible on later dates because
+cross-date airframe overlap is accepted by design; the final report includes a
+pre-registered sensitivity analysis excluding those aircraft. The test
+partition of this hour was evaluated once, for one scenario, during the first
+smoke run (section 10.1), before the D7 fix.
 
 ### 1.4 Runtime and memory versus expectation
 
@@ -842,13 +845,13 @@ only.
 
 ## 13. Next steps
 
-1. **Phase B:** exclude hour `2023-01-16T18` from the final dataset (or at
-   least from test); split validation by aircraft into selection and
-   reporting parts. The split is done in `effebca` (section 16).
+1. **Phase B:** complete. The tracked sampling plan excludes the pilot date,
+   separates validation selection and reporting aircraft, and fixes the
+   multi-block analysis before collection.
 2. **Short-horizon recurrent error:** fix the recurrent models' unnecessary
    correction at zero delay before Phase B. Done in `e5a3183` (section 15).
-3. **Phase E:** tune the EKF on validation, bootstrap confidence intervals by
-   aircraft, and evaluate once on the frozen test set.
+3. **Phases C–E:** implement the block pipeline, tune and select on validation,
+   then evaluate the frozen test blocks once using block-level intervals.
 
 ---
 
