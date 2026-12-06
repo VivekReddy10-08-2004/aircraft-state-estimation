@@ -13,6 +13,9 @@ with a classical state estimator. The complete research plan is available in
 
 ## Current status
 
+For the dated implementation handoff and the exact next action, see
+[Project status and next action](docs/project-status.md).
+
 The initial data-pipeline and baseline milestone is implemented:
 
 - download public OpenSky CSV archives;
@@ -330,6 +333,9 @@ aircraft-state-estimation/
 
 ## Detailed methodology
 
+- [Project status and next action](docs/project-status.md)
+- [Dataset sampling and analysis plan](docs/dataset-sampling-plan.md)
+- [OpenSky query constraints and known gaps](docs/important_consideration.md)
 - [State-vector normalization](docs/data-normalization.md)
 - [Data pipeline and baseline construction](docs/data-pipeline-and-baseline.md)
 - [Research proposal](Research%20Proposal.md)
