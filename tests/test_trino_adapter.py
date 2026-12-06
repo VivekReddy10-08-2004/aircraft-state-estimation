@@ -144,3 +144,20 @@ def test_adapter_rejects_invalid_partition_range(
 def test_geographic_bounds_are_validated() -> None:
     with pytest.raises(ValueError, match="Latitude"):
         GeographicBounds(50.0, 40.0, -76.0, -66.0)
+
+
+def test_iter_partitions_queries_next_hour_only_after_previous_is_consumed() -> None:
+    calls: list[str] = []
+
+    def execute(query: str) -> pd.DataFrame:
+        calls.append(query)
+        return raw_trino_frame()
+
+    partitions = OpenSkyTrinoAdapter(
+        start_hour=HOUR, end_hour=HOUR + 10800, query_executor=execute
+    ).iter_partitions(skip={HOUR + 3600})
+
+    hour, rows, frame = next(partitions)
+    assert (hour, rows, len(frame), len(calls)) == (HOUR, 1, 1, 1)
+    assert [hour for hour, _, _ in partitions] == [HOUR + 7200]
+    assert f"hour = {HOUR + 7200}" in calls[1] and len(calls) == 2

@@ -73,6 +73,7 @@ aircraft-state-estimation = "aircraft_state_estimation:main"
 normalize-opensky = "aircraft_state_estimation.data.cli:main"
 build-baseline = "aircraft_state_estimation.baseline_pipeline:main"
 ingest-opensky = "aircraft_state_estimation.data.ingestion_cli:main"
+extract-blocks = "aircraft_state_estimation.data.blocks:main"
 compare-estimators = "aircraft_state_estimation.comparison_pipeline:main"
 
 [build-system]

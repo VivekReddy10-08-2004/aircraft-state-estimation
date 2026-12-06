@@ -1,0 +1,53 @@
+# Block manifest of record (docs/dataset-sampling-plan.md, section 5).
+# Each block is 3 contiguous UTC hours from start_hour_utc. One extractor run
+# handles one block and queries its three hour partitions sequentially.
+output_dir: artifacts/blocks
+
+normalization:
+  maximum_contact_age_s: 15.0
+  maximum_position_age_s: 15.0
+
+regions:
+  northeast:
+    min_latitude_deg: 39.0
+    max_latitude_deg: 45.5
+    min_longitude_deg: -76.0
+    max_longitude_deg: -66.0
+  # Held-out airspace: test blocks only.
+  great_lakes:
+    min_latitude_deg: 39.0
+    max_latitude_deg: 45.5
+    min_longitude_deg: -90.0
+    max_longitude_deg: -80.0
+
+held_out_regions: [great_lakes]
+
+blocks:
+  - {id: T1, split: train, region: northeast, start_hour_utc: 2023-02-07T12:00:00Z}
+  - {id: T2, split: train, region: northeast, start_hour_utc: 2023-02-25T17:00:00Z}
+  - {id: T3, split: train, region: northeast, start_hour_utc: 2023-03-14T21:00:00Z}
+  - {id: T4, split: train, region: northeast, start_hour_utc: 2023-04-17T17:00:00Z}
+  - {id: T5, split: train, region: northeast, start_hour_utc: 2023-04-29T12:00:00Z}
+  - {id: T6, split: train, region: northeast, start_hour_utc: 2023-05-18T03:00:00Z}
+  - {id: T7, split: train, region: northeast, start_hour_utc: 2023-06-10T21:00:00Z}
+  - {id: T8, split: train, region: northeast, start_hour_utc: 2023-07-17T17:00:00Z}
+  - {id: T9, split: train, region: northeast, start_hour_utc: 2023-07-30T12:00:00Z}
+  - {id: T10, split: train, region: northeast, start_hour_utc: 2023-08-23T21:00:00Z}
+  - {id: T11, split: train, region: northeast, start_hour_utc: 2023-09-09T03:00:00Z}
+  - {id: T12, split: train, region: northeast, start_hour_utc: 2023-09-26T12:00:00Z}
+  - {id: V1, split: validation, region: northeast, start_hour_utc: 2023-10-16T17:00:00Z}
+  - {id: V2, split: validation, region: northeast, start_hour_utc: 2023-10-28T12:00:00Z}
+  - {id: V3, split: validation, region: northeast, start_hour_utc: 2023-11-08T21:00:00Z}
+  - {id: V4, split: validation, region: northeast, start_hour_utc: 2023-11-26T03:00:00Z}
+  - {id: S1, split: test, region: northeast, start_hour_utc: 2024-01-17T17:00:00Z}
+  - {id: S2, split: test, region: northeast, start_hour_utc: 2024-02-10T12:00:00Z}
+  - {id: S3, split: test, region: northeast, start_hour_utc: 2024-03-05T21:00:00Z}
+  - {id: S4, split: test, region: northeast, start_hour_utc: 2024-03-24T03:00:00Z}
+  - {id: S5, split: test, region: northeast, start_hour_utc: 2024-01-30T12:00:00Z}
+  - {id: S6, split: test, region: northeast, start_hour_utc: 2024-02-24T17:00:00Z}
+  - {id: S7, split: test, region: northeast, start_hour_utc: 2024-03-10T21:00:00Z}
+  - {id: S8, split: test, region: northeast, start_hour_utc: 2024-03-19T03:00:00Z}
+  - {id: H1, split: test, region: great_lakes, start_hour_utc: 2024-01-24T17:00:00Z}
+  - {id: H2, split: test, region: great_lakes, start_hour_utc: 2024-03-16T21:00:00Z}
+  - {id: H3, split: test, region: great_lakes, start_hour_utc: 2024-02-03T12:00:00Z}
+  - {id: H4, split: test, region: great_lakes, start_hour_utc: 2024-03-12T03:00:00Z}

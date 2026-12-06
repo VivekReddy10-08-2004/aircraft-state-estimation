@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Collection, Iterator
 from dataclasses import asdict, dataclass, field
 from math import isfinite
 
@@ -91,9 +91,7 @@ def build_state_vectors_query(
     where = "\n  AND ".join(predicates)
     limit_clause = f"\nLIMIT {limit}" if limit is not None else ""
     return (
-        f"SELECT\n    {columns}\n"
-        "FROM state_vectors_data4\n"
-        f"WHERE {where}{limit_clause}"
+        f"SELECT\n    {columns}\nFROM state_vectors_data4\nWHERE {where}{limit_clause}"
     )
 
 
@@ -121,44 +119,14 @@ class OpenSkyTrinoAdapter:
 
     def ingest(self) -> IngestionResult:
         """Execute one query per partition, sequentially, then normalize."""
-        hours = list(range(self.start_hour, self.end_hour, SECONDS_PER_HOUR))
-        request_id = self.request_id or (
-            f"state-vectors-{self.start_hour}-{self.end_hour}"
-        )
-        queries = [
-            build_state_vectors_query(
-                hour,
-                region=self.region,
-                limit=self.limit_per_hour,
-            )
-            for hour in hours
-        ]
-
-        if self.query_executor is None:
-            raw_frames = self._execute_live_sequentially(queries)
-        else:
-            raw_frames = [self.query_executor(query) for query in queries]
-
-        normalized_frames = []
-        partition_rows: dict[str, int] = {}
-        for hour, raw in zip(hours, raw_frames, strict=True):
-            prepared = _prepare_raw_frame(raw)
-            partition_rows[str(hour)] = len(prepared)
-            normalized_frames.append(
-                normalize_trino_result(
-                    prepared,
-                    query_id=f"{request_id}:{hour}",
-                    config=self.config,
-                )
-            )
-
-        frame = pd.concat(normalized_frames, ignore_index=True)
+        partitions = list(self.iter_partitions())
+        frame = pd.concat([part for _, _, part in partitions], ignore_index=True)
         parameters: dict[str, object] = {
-            "request_id": request_id,
+            "request_id": self._request_id,
             "start_hour": self.start_hour,
             "end_hour": self.end_hour,
-            "partitions": hours,
-            "partition_rows": partition_rows,
+            "partitions": self.hours,
+            "partition_rows": {str(hour): rows for hour, rows, _ in partitions},
             "region": asdict(self.region) if self.region is not None else None,
             "limit_per_hour": self.limit_per_hour,
             "normalization": asdict(self.config),
@@ -169,24 +137,65 @@ class OpenSkyTrinoAdapter:
             parameters=parameters,
         )
 
+    def iter_partitions(
+        self, *, skip: Collection[int] = ()
+    ) -> Iterator[tuple[int, int, pd.DataFrame]]:
+        """Yield (hour, raw rows, normalized frame) one partition at a time.
+
+        Each query runs only after the previous hour was consumed, so a caller
+        can persist an hour before the next query starts. Hours in ``skip`` are
+        never queried.
+        """
+        hours = [hour for hour in self.hours if hour not in skip]
+        if not hours:
+            return
+        queries = [
+            build_state_vectors_query(
+                hour,
+                region=self.region,
+                limit=self.limit_per_hour,
+            )
+            for hour in hours
+        ]
+        raw_frames = (
+            self._execute_live_sequentially(queries)
+            if self.query_executor is None
+            else map(self.query_executor, queries)
+        )
+        for hour, raw in zip(hours, raw_frames, strict=True):
+            prepared = _prepare_raw_frame(raw)
+            yield (
+                hour,
+                len(prepared),
+                normalize_trino_result(
+                    prepared,
+                    query_id=f"{self._request_id}:{hour}",
+                    config=self.config,
+                ),
+            )
+
+    @property
+    def hours(self) -> list[int]:
+        return list(range(self.start_hour, self.end_hour, SECONDS_PER_HOUR))
+
+    @property
+    def _request_id(self) -> str:
+        return self.request_id or f"state-vectors-{self.start_hour}-{self.end_hour}"
+
     @staticmethod
-    def _execute_live_sequentially(queries: list[str]) -> list[pd.DataFrame]:
+    def _execute_live_sequentially(queries: list[str]) -> Iterator[pd.DataFrame]:
         """Use one browser-authenticated connection for sequential requests."""
         from pyopensky.trino import Trino
         from sqlalchemy import text
 
-        frames: list[pd.DataFrame] = []
         client = Trino()
         with client.connect() as connection:
             for query in queries:
                 result = connection.execute(text(query))
-                frames.append(
-                    pd.DataFrame.from_records(
-                        result.fetchall(),
-                        columns=list(result.keys()),
-                    )
+                yield pd.DataFrame.from_records(
+                    result.fetchall(),
+                    columns=list(result.keys()),
                 )
-        return frames
 
 
 def _validate_partition_hour(value: int, name: str) -> None:
