@@ -24,7 +24,7 @@ test dates; the one-hour pilot is development evidence only.
 | Estimators | complete for development | Causal DR, delay-aware EKF, GRU, and LSTM use shared schedules and targets |
 | Phase A pilot | complete | Full 20-scenario development grid; known segmentation, pool, zero-delay, and selection-overlap defects resolved |
 | Phase B design | complete and frozen for implementation | 84 hours in 28 blocks; deterministic sampling and block-level primary analysis fixed in advance |
-| Clean timing baseline | pending | Stage timers exist, but the current runner has not been rerun idle under `/usr/bin/time -v` |
+| Clean timing baseline | complete | 20 scenarios in 25 min 23 s, 8.25 GiB peak RSS; stage timings and hashes are in Phase A results section 17 |
 | Phase C1 manifest | complete | Commit `3647fcb`; `configs/blocks.yaml` and strict validation match all 28 planned blocks |
 | Phase C2 extraction | complete offline | Commit `7b7d46a`; guarded sequential queries, strict checkpoints, resume/idempotency, provenance, cancellation, and non-networked query printing are tested |
 | Phase C3–C7 | not implemented | Per-block preparation, manifest partitions, training mixture, test sampling/evaluation, and aggregation remain |
@@ -37,31 +37,23 @@ all 122 tests, scoped Ruff (`src`, `tests`, and `scripts`), mypy, and
 `git diff --check` passed. No live OpenSky query was used to validate C2.
 
 The CUDA environment is ready for later training (PyTorch CUDA 12.8 sees the
-RTX 4090). Storage is not ready: the filesystem had about 80 GB free at 92%
-usage, while existing artifacts already occupied about 15 GB. T1 must supply a
+RTX 4090). Storage is not ready: the filesystem has about 98 GB free at 89%
+usage, while artifacts occupy about 16 GB. T1 must supply a
 measured full-experiment storage projection before collection continues.
 
-## Recommended next action: measure the clean timing baseline
+## Recommended next action: implement Phase C3
 
-Do not query T1 yet. With the machine otherwise idle, rerun the existing
-development comparison from committed code into a new output directory:
+Do not query T1 yet. Add per-block preparation by reusing the existing
+segmentation, observation-building, and ENU-projection steps from the
+comparison runner. Process one three-hour block at a time so tracks may cross
+hour boundaries, and write its prepared artifacts under `prepared/<block>/`
+with the source-hour checksums, code commit, and preparation-config hash.
 
-```sh
-/usr/bin/time -v uv run compare-estimators \
-  --config configs/comparison-pilot2-1hz.yaml \
-  --output-dir artifacts/comparison/pilot2-2023-01-16T18-northeast-timing-baseline
-```
-
-This reads the already-ingested pilot data; it does not connect to Trino.
-Record the external elapsed time and maximum RSS, plus `elapsed_s`,
-`peak_memory_bytes`, all four `stage_elapsed_s` values, and per-scenario
-`window_build_elapsed_s` from `run-report.json`. Confirm the output completed
-all 20 scenarios and that window building still occurs after filtering to the
-reporting partition.
-
-After recording that baseline, implement Phase C3 per-block preparation. Do
-not collect T1 yet: first reproduce the pilot hour through the block path, then
-use the live-run gates below for the one allowed T1 resource measurement.
+The first acceptance check is the existing pilot hour represented as one
+development block: its prepared trajectory/observation identities and Phase A
+metrics must match the current path. Only after that reproduction passes should
+the one allowed live T1 extraction and preparation resource measurement use
+the gates below.
 
 ## Mandatory OpenSky directions for agents
 

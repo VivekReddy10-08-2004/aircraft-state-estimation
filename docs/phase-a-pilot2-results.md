@@ -1082,3 +1082,54 @@ earlier validation set, so values differ slightly from sections 14–15.
 | `run-report.json` SHA-256 | `616be895efbfe1c005c2f02ce32aef06ae9a7fc3cd51da7d7ecb0e10dd8ce8b2` |
 | `metrics.csv` SHA-256 | `e0f0b08437fa5d4fb4426db0212a55a86b7c62065e59bf2ad9296a7af52c9482` |
 | Command | `/usr/bin/time -v uv run compare-estimators --config configs/comparison-pilot2-1hz.yaml --output-dir artifacts/comparison/pilot2-2023-01-16T18-northeast-reporting-split` |
+
+---
+
+## 17. Clean stage-timing baseline
+
+This run repeated the section 16 reporting-split experiment from committed
+code after stopping the Inkling GPU server and pausing the unrelated 31-core
+process. It used existing local ingestion artifacts and made no Trino request.
+
+| Property | Value |
+| --- | ---: |
+| Completed scenarios | 20 / 20 |
+| Evaluation partition / dataset role | reporting / development-only |
+| Runner elapsed time | 1,517.0 s (25 min 17 s) |
+| External wall time (`/usr/bin/time -v`) | 25 min 23.37 s |
+| Peak RSS (run report) | 8,853,594,112 bytes (8.25 GiB) |
+| Peak RSS (`/usr/bin/time -v`) | 8,646,088 KiB (8.25 GiB) |
+| Peak worker RSS | 3,201,818,624 bytes (2.98 GiB) |
+| Output size | 1.3 GiB |
+
+Stage wall times from `run-report.json`:
+
+| Stage | Seconds | Share of runner time |
+| --- | ---: | ---: |
+| Preparation | 24.6 | 1.6% |
+| Training mixture | 645.7 | 42.6% |
+| Recurrent training | 661.5 | 43.6% |
+| Evaluation | 184.8 | 12.2% |
+
+Per-scenario `window_build_elapsed_s` ranged from 14.46 to 15.65 s, with a
+15.24 s mean and 304.89 s summed across scenarios. Scenarios run with six CPU
+workers, so that sum is intentionally greater than evaluation wall time. The
+runner filters to the reporting partition before dispatching scenario window
+construction; the timing therefore excludes train, validation, and test
+aircraft.
+
+The clean measurement replaces the earlier runtime estimate. Training-mixture
+construction and recurrent training account for 86.2% of runner time; initial
+preparation is not the bottleneck. Peak RSS remains below the 16 GiB Phase A
+limit. The `metrics.csv` hash exactly matches the section 16 reporting-split
+run, confirming that the timing instrumentation and clean rerun did not change
+the scored results.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| `run-report.json` | `f43f050bb4012ea2d8f316bb0a39f7154400d59903011de4d02d63cf843a75d5` |
+| `metrics.csv` | `e0f0b08437fa5d4fb4426db0212a55a86b7c62065e59bf2ad9296a7af52c9482` |
+| `models/gru.pt` | `117f443893581e166b8afccf7a8dd20b3bd14ce5f3c0445b65fdb44af584bcd1` |
+| `models/lstm.pt` | `34ab0cfbe80d2b123f3caab5ccdf031c295c6f956ebd0722a4f9972dc60fc3b2` |
+
+Directory: `artifacts/comparison/pilot2-2023-01-16T18-northeast-timing-baseline/`.
