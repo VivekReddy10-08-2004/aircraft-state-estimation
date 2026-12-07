@@ -25,71 +25,43 @@ test dates; the one-hour pilot is development evidence only.
 | Phase A pilot | complete | Full 20-scenario development grid; known segmentation, pool, zero-delay, and selection-overlap defects resolved |
 | Phase B design | complete and frozen for implementation | 84 hours in 28 blocks; deterministic sampling and block-level primary analysis fixed in advance |
 | Clean timing baseline | pending | Stage timers exist, but the current runner has not been rerun idle under `/usr/bin/time -v` |
-| Phase C1 manifest | implemented but uncommitted | `configs/blocks.yaml` and manifest validation match all 28 planned blocks |
-| Phase C2 extraction | partially implemented and uncommitted | Sequential hourly iteration, checksummed hourly files, resume, and query printing work; safety and provenance gaps remain below |
+| Phase C1 manifest | complete | Commit `3647fcb`; `configs/blocks.yaml` and strict validation match all 28 planned blocks |
+| Phase C2 extraction | complete offline | Commit `7b7d46a`; guarded sequential queries, strict checkpoints, resume/idempotency, provenance, cancellation, and non-networked query printing are tested |
 | Phase C3–C7 | not implemented | Per-block preparation, manifest partitions, training mixture, test sampling/evaluation, and aggregation remain |
 | Phase D collection | not started | No block has been accepted into `artifacts/blocks/` |
 | Phase E final experiment | not started | No final EKF tuning, three-seed training, or frozen test evaluation has run |
 
-Local commits are ahead of `origin/master`, and the working tree also has
-uncommitted Phase C files. Treat those files as work in progress, not as an
-accepted extractor. At the latest review, all 109 tests, Ruff, and mypy passed;
-that proves the tested paths, not the missing live-query safeguards.
+Local commits are ahead of `origin/master`. Phase C1 and C2 are committed and
+the extractor has passed its offline acceptance boundary. At the latest review,
+all 122 tests, scoped Ruff (`src`, `tests`, and `scripts`), mypy, and
+`git diff --check` passed. No live OpenSky query was used to validate C2.
 
 The CUDA environment is ready for later training (PyTorch CUDA 12.8 sees the
 RTX 4090). Storage is not ready: the filesystem had about 80 GB free at 92%
 usage, while existing artifacts already occupied about 15 GB. T1 must supply a
 measured full-experiment storage projection before collection continues.
 
-## Recommended next action: finish Phase C2
+## Recommended next action: measure the clean timing baseline
 
-Do not query T1 yet. Complete the current block extractor as one reviewable
-commit. Its acceptance boundary is:
+Do not query T1 yet. With the machine otherwise idle, rerun the existing
+development comparison from committed code into a new output directory:
 
-1. **Reject empty hours.** An hour with zero raw or normalized rows must not
-   receive a completion marker. Stop the block and leave earlier verified
-   hours resumable.
-2. **Classify failures.** Retry only a Trino queue-full response, sequentially,
-   with bounded exponential backoff. Authentication, authorization, SQL,
-   partition/entitlement, scan-limit, and malformed-result failures stop
-   immediately.
-3. **Enforce the five-minute action point.** Record queued, execution, and
-   download time. A query that completes after five minutes may be saved, but
-   extraction then stops so the block can be reduced or investigated. For a
-   still-running query at five minutes, cancel it server-side when the client
-   exposes cancellation; otherwise stop and require the operator to kill it in
-   the Trino UI. Never rely on terminating only the local process.
-4. **Make completion idempotent.** A checksum-valid completed block is reported
-   as skipped/successful. A missing file or invalid marker causes only that
-   hour to be queried again.
-5. **Validate completion markers.** Verify the hour, row counts, schema version,
-   expected filenames, and checksum before skipping an hour. A marker is
-   installed only after its Parquet file is durably in place.
-6. **Record provenance.** Each hour records the UTC partition, region, SQL
-   hash, attempts, timings, raw/normalized rows, aircraft and time bounds,
-   Parquet checksum, schema version, code commit/dirty state, client versions,
-   and peak RSS. Do not record credentials, OAuth tokens, or `.env` values.
-7. **Keep dry-run non-networked.** `--print-queries` (or a renamed `--dry-run`)
-   must validate the manifest and show the exact three statements without
-   opening a connection.
+```sh
+/usr/bin/time -v uv run compare-estimators \
+  --config configs/comparison-pilot2-1hz.yaml \
+  --output-dir artifacts/comparison/pilot2-2023-01-16T18-northeast-timing-baseline
+```
 
-Minimum tests for this commit:
+This reads the already-ingested pilot data; it does not connect to Trino.
+Record the external elapsed time and maximum RSS, plus `elapsed_s`,
+`peak_memory_bytes`, all four `stage_elapsed_s` values, and per-scenario
+`window_build_elapsed_s` from `run-report.json`. Confirm the output completed
+all 20 scenarios and that window building still occurs after filtering to the
+reporting partition.
 
-- empty hour is incomplete and later hours are not queried;
-- queue-full retries are bounded, while authentication and scan-limit errors
-  never retry;
-- a slow completed query is checkpointed and then stops the block;
-- cancellation is attempted on timeout or interruption;
-- a valid completed block is a no-op;
-- a corrupt marker, missing Parquet, or checksum mismatch re-queries only that
-  hour;
-- logs and manifests contain no credential or token values;
-- existing adapter, ingestion, and block tests remain green.
-
-After those tests pass: run Ruff, mypy, and the full test suite; review the
-diff; commit C1 and C2 as a small batch. Then run the clean Phase A timing
-baseline. Phase C3 per-block preparation is the next implementation task after
-that baseline—not data collection.
+After recording that baseline, implement Phase C3 per-block preparation. Do
+not collect T1 yet: first reproduce the pilot hour through the block path, then
+use the live-run gates below for the one allowed T1 resource measurement.
 
 ## Mandatory OpenSky directions for agents
 
