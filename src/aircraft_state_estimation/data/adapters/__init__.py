@@ -6,6 +6,8 @@ from .trino import (
     TRINO_SOURCE,
     GeographicBounds,
     OpenSkyTrinoAdapter,
+    TrinoQueryTimeoutError,
+    TrinoQueryTooSlowError,
     build_state_vectors_query,
 )
 
@@ -17,5 +19,7 @@ __all__ = [
     "OpenSkyArchiveAdapter",
     "OpenSkyTrinoAdapter",
     "StateVectorAdapter",
+    "TrinoQueryTimeoutError",
+    "TrinoQueryTooSlowError",
     "build_state_vectors_query",
 ]

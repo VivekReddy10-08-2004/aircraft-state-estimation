@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 
@@ -7,7 +8,10 @@ import pandas as pd
 import pytest
 import yaml
 
+from aircraft_state_estimation.data import blocks as blocks_module
+from aircraft_state_estimation.data.adapters import trino as trino_module
 from aircraft_state_estimation.data.blocks import (
+    EmptyPartitionError,
     extract_block,
     load_block_manifest,
 )
@@ -26,7 +30,6 @@ def test_tracked_manifest_matches_sampling_plan() -> None:
             r"^\| ([TVSH]\d+) \| \S+ \| \w+ \| [ABCD] \| (\d+) \|", plan, re.MULTILINE
         )
     }
-
     assert {b: blk.start_hour for b, blk in manifest.blocks.items()} == table
     counts = pd.Series(
         [(b.split, b.region) for b in manifest.blocks.values()]
@@ -37,6 +40,32 @@ def test_tracked_manifest_matches_sampling_plan() -> None:
         ("validation", "northeast"): 4,
         ("test", "great_lakes"): 4,
     }
+
+
+def test_print_queries_is_a_non_networked_dry_run(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def fail_if_constructed(*args: object, **kwargs: object) -> None:
+        raise AssertionError("dry-run constructed a Trino adapter")
+
+    monkeypatch.setattr(blocks_module, "OpenSkyTrinoAdapter", fail_if_constructed)
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "extract-blocks",
+            "--manifest",
+            str(ROOT / "configs/blocks.yaml"),
+            "--block",
+            "T1",
+            "--print-queries",
+        ],
+    )
+
+    blocks_module.main()
+
+    output = capsys.readouterr().out
+    assert output.count("FROM state_vectors_data4") == 3
+    assert output.count("WHERE hour = ") == 3
 
 
 def _manifest_file(tmp_path: Path, blocks: list[dict[str, str]]) -> Path:
@@ -132,6 +161,14 @@ def _raw_hour(query: str) -> pd.DataFrame:
     )
 
 
+def _recording_executor(queries: list[str]):
+    def execute(query: str) -> pd.DataFrame:
+        queries.append(query)
+        return _raw_hour(query)
+
+    return execute
+
+
 def _t1_manifest(tmp_path: Path):
     return load_block_manifest(
         _manifest_file(tmp_path, [_block("T1", "2023-02-07T12:00:00Z")])
@@ -140,9 +177,12 @@ def _t1_manifest(tmp_path: Path):
 
 def test_extract_block_queries_each_hour_partition_and_writes_ingestion_output(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     manifest = _t1_manifest(tmp_path)
     queries: list[str] = []
+    token = "must-not-appear-in-provenance"
+    monkeypatch.setenv("OPENSKY_CLIENT_SECRET", token)
 
     def execute(query: str) -> pd.DataFrame:
         queries.append(query)
@@ -160,8 +200,19 @@ def test_extract_block_queries_each_hour_partition_and_writes_ingestion_output(
     assert set(loaded["source_parameters"]["partition_sha256"]) == {
         str(T1_START + i * 3600) for i in range(3)
     }
-    with pytest.raises(FileExistsError):
-        extract_block(manifest, "T1", query_executor=execute)
+    before = list(queries)
+    assert extract_block(manifest, "T1", query_executor=execute) == result
+    assert queries == before
+
+    record = json.loads(
+        (tmp_path / f"blocks/T1/hours/{T1_START}.json").read_text()
+    )
+    assert record["raw_rows"] == record["normalized_rows"] == 2
+    assert record["query_sha256"] and record["sha256"]
+    assert record["schema_version"]
+    assert set(record["code"]) == {"commit", "dirty"}
+    assert set(record["client_versions"]) == {"pandas", "pyopensky", "trino"}
+    assert token not in json.dumps(record)
 
 
 def test_failed_hour_resumes_without_requerying_completed_hours(tmp_path: Path) -> None:
@@ -183,7 +234,7 @@ def test_failed_hour_resumes_without_requerying_completed_hours(tmp_path: Path) 
     extract_block(
         manifest,
         "T1",
-        query_executor=lambda q: second.append(q) or _raw_hour(q),
+        query_executor=_recording_executor(second),
     )
     assert [re.search(r"hour = (\d+)", q).group(1) for q in second] == [  # type: ignore[union-attr]
         str(T1_START + 3600),
@@ -208,7 +259,68 @@ def test_corrupted_hour_is_requeried(tmp_path: Path) -> None:
     extract_block(
         manifest,
         "T1",
-        query_executor=lambda q: requeried.append(q) or _raw_hour(q),
+        query_executor=_recording_executor(requeried),
     )
     assert len(requeried) == 2
     assert f"hour = {T1_START}" in requeried[0]
+
+
+@pytest.mark.parametrize("damage", ["marker", "missing_parquet"])
+def test_incomplete_hour_is_requeried(tmp_path: Path, damage: str) -> None:
+    manifest = _t1_manifest(tmp_path)
+    hours = tmp_path / "blocks/T1/hours"
+
+    def fail_on_third(query: str) -> pd.DataFrame:
+        if f"hour = {T1_START + 7200}" in query:
+            raise RuntimeError("stop")
+        return _raw_hour(query)
+
+    with pytest.raises(RuntimeError):
+        extract_block(manifest, "T1", query_executor=fail_on_third)
+    if damage == "marker":
+        (hours / f"{T1_START}.json").write_text("not json")
+    else:
+        (hours / f"{T1_START}.parquet").unlink()
+
+    requeried: list[str] = []
+    extract_block(
+        manifest,
+        "T1",
+        query_executor=_recording_executor(requeried),
+    )
+    assert len(requeried) == 2
+    assert f"hour = {T1_START}" in requeried[0]
+
+
+def test_zero_row_hour_is_rejected_without_a_checkpoint(tmp_path: Path) -> None:
+    manifest = _t1_manifest(tmp_path)
+    calls = 0
+
+    def empty(query: str) -> pd.DataFrame:
+        nonlocal calls
+        calls += 1
+        return pd.DataFrame()
+
+    with pytest.raises(EmptyPartitionError, match="zero rows"):
+        extract_block(manifest, "T1", query_executor=empty)
+
+    assert calls == 1
+    assert not (tmp_path / f"blocks/T1/hours/{T1_START}.json").exists()
+
+
+def test_completed_slow_hour_is_checkpointed_before_block_stops(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manifest = _t1_manifest(tmp_path)
+    calls: list[str] = []
+    monkeypatch.setattr(trino_module, "QUERY_ACTION_LIMIT_S", -1.0)
+
+    with pytest.raises(trino_module.TrinoQueryTooSlowError, match="investigate"):
+        extract_block(
+            manifest,
+            "T1",
+            query_executor=_recording_executor(calls),
+        )
+
+    assert len(calls) == 1
+    assert (tmp_path / f"blocks/T1/hours/{T1_START}.json").is_file()

@@ -159,7 +159,7 @@ def test_comparison_runner_smoke_test(tmp_path: Path) -> None:
 
 
 def test_training_trajectory_fractions_are_nested_and_keep_full_validation() -> None:
-    rows = []
+    rows: list[dict[str, str]] = []
     for partition, count in (("train", 8), ("validation", 4)):
         for index in range(count):
             rows.extend(

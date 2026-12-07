@@ -10,15 +10,21 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.metadata
 import json
 import os
+import resource
+import subprocess
 from dataclasses import asdict, dataclass, fields
 from datetime import UTC, date, datetime, timedelta
 from itertools import pairwise
 from pathlib import Path
+from time import perf_counter
 from typing import Any
 
 import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
 import yaml
 
 from .adapters import (
@@ -28,8 +34,9 @@ from .adapters import (
     OpenSkyTrinoAdapter,
     build_state_vectors_query,
 )
-from .adapters.trino import SECONDS_PER_HOUR, QueryExecutor
+from .adapters.trino import SECONDS_PER_HOUR, QueryExecutor, TrinoPartition
 from .ingestion import (
+    OUTPUT_FILENAMES,
     IngestionConfig,
     TrinoSourceConfig,
     _parse_utc_hour,
@@ -37,12 +44,18 @@ from .ingestion import (
     run_ingestion,
 )
 from .normalize import NormalizationConfig
+from .schema import SCHEMA_VERSION
 
 BLOCK_HOURS = 3
 SPLITS = ("train", "validation", "test")
 ELIGIBLE_YEARS = (2023, 2024)
 PILOT_DATE = date(2023, 1, 16)
 MAXIMUM_REGION_SPAN_DEG = (6.5, 10.0)  # latitude, longitude (plan section 3)
+REPOSITORY_ROOT = Path(__file__).resolve().parents[3]
+
+
+class EmptyPartitionError(RuntimeError):
+    """An expected OpenSky hour returned no usable rows."""
 
 
 def _utc(text: str) -> datetime:
@@ -200,10 +213,19 @@ def extract_block(
     """Extract one block hour by hour, then write standard ingestion output."""
     block = manifest.blocks[block_id]
     block_dir = manifest.output_dir / block_id
-    if (block_dir / "ingestion-manifest.json").is_file():
-        raise FileExistsError(f"Block {block_id} is already extracted: {block_dir}")
     hour_dir = block_dir / "hours"
     hour_dir.mkdir(parents=True, exist_ok=True)
+    queries = dict(zip(block.hours, block_queries(manifest, block_id), strict=True))
+    completed = {
+        hour: record
+        for hour, query in queries.items()
+        if (record := _verified_hour(hour_dir, hour, _text_sha256(query)))
+    }
+    completion_marker = block_dir / "ingestion-manifest.json"
+    if completion_marker.is_file() and len(completed) == len(block.hours):
+        loaded = _load_completed_block(block_dir, completed)
+        if loaded is not None:
+            return loaded
 
     adapter = OpenSkyTrinoAdapter(
         start_hour=block.start_hour,
@@ -213,13 +235,25 @@ def extract_block(
         query_executor=query_executor,
         request_id=block_id,
     )
-    completed = {hour for hour in block.hours if _verified_hour(hour_dir, hour)}
-    for hour, raw_rows, frame in adapter.iter_partitions(skip=completed):
-        _write_hour(hour_dir, hour, raw_rows, frame)
+    code_state = _git_state()
+    client_versions = _client_versions()
+    for partition in adapter.iter_partitions(skip=completed):
+        if partition.raw_rows == 0 or partition.frame.empty:
+            raise EmptyPartitionError(
+                f"Block {block_id} hour {partition.hour} returned zero rows"
+            )
+        _write_hour(
+            hour_dir,
+            partition,
+            query=queries[partition.hour],
+            region=manifest.regions[block.region],
+            code_state=code_state,
+            client_versions=client_versions,
+        )
 
     records = []
     for hour in block.hours:
-        record = _verified_hour(hour_dir, hour)
+        record = _verified_hour(hour_dir, hour, _text_sha256(queries[hour]))
         if record is None:
             raise RuntimeError(f"Block {block_id} hour {hour} failed verification")
         records.append(record)
@@ -253,7 +287,12 @@ def extract_block(
         normalization=manifest.normalization,
         output_dir=block_dir,
     )
-    return run_ingestion(config, adapter=_CompletedHours(result))
+    overwrite = any((block_dir / name).exists() for name in OUTPUT_FILENAMES)
+    return run_ingestion(
+        config,
+        adapter=_CompletedHours(result),
+        overwrite=overwrite,
+    )
 
 
 @dataclass(frozen=True)
@@ -264,16 +303,54 @@ class _CompletedHours:
         return self.result
 
 
-def _write_hour(hour_dir: Path, hour: int, raw_rows: int, frame: pd.DataFrame) -> None:
+def _write_hour(
+    hour_dir: Path,
+    partition: TrinoPartition,
+    *,
+    query: str,
+    region: GeographicBounds,
+    code_state: dict[str, Any],
+    client_versions: dict[str, str],
+) -> None:
+    hour = partition.hour
+    frame = partition.frame
     parquet = hour_dir / f"{hour}.parquet"
     temporary = hour_dir / f".{hour}.parquet.tmp"
+    write_started = perf_counter()
     frame.to_parquet(temporary, index=False)
     os.replace(temporary, parquet)
+    write_elapsed = perf_counter() - write_started
     record = {
+        "attempts": partition.attempts,
+        "client_versions": client_versions,
+        "code": code_state,
+        "created_at_utc": datetime.now(UTC).isoformat(),
+        "download_elapsed_s": partition.download_elapsed_s,
+        "execute_elapsed_s": partition.execute_elapsed_s,
         "hour": hour,
-        "raw_rows": raw_rows,
         "normalized_rows": len(frame),
+        "normalization_elapsed_s": partition.normalization_elapsed_s,
+        "parquet": parquet.name,
+        "peak_memory_bytes": _peak_memory_bytes(),
+        "query_elapsed_s": partition.query_elapsed_s,
+        "queued_elapsed_s": _milliseconds_as_seconds(
+            partition.query_stats.get("queuedTimeMillis")
+        ),
+        "query_sha256": _text_sha256(query),
+        "query_stats": _safe_query_stats(partition.query_stats),
+        "raw_rows": partition.raw_rows,
+        "region": asdict(region),
+        "schema_version": SCHEMA_VERSION,
         "sha256": _sha256(parquet),
+        "timestamp_max_s": _optional_float(frame["timestamp_s"].max()),
+        "timestamp_min_s": _optional_float(frame["timestamp_s"].min()),
+        "total_elapsed_s": (
+            partition.query_elapsed_s
+            + partition.normalization_elapsed_s
+            + write_elapsed
+        ),
+        "unique_aircraft": int(frame["icao24"].dropna().nunique()),
+        "write_elapsed_s": write_elapsed,
     }
     # The record is the hour's completion marker, so it is installed last.
     marker = hour_dir / f"{hour}.json"
@@ -282,13 +359,32 @@ def _write_hour(hour_dir: Path, hour: int, raw_rows: int, frame: pd.DataFrame) -
     os.replace(temporary, marker)
 
 
-def _verified_hour(hour_dir: Path, hour: int) -> dict[str, Any] | None:
+def _verified_hour(
+    hour_dir: Path, hour: int, query_sha256: str
+) -> dict[str, Any] | None:
     marker = hour_dir / f"{hour}.json"
     parquet = hour_dir / f"{hour}.parquet"
     if not (marker.is_file() and parquet.is_file()):
         return None
-    record: dict[str, Any] = json.loads(marker.read_text())
-    return record if record.get("sha256") == _sha256(parquet) else None
+    try:
+        record: dict[str, Any] = json.loads(marker.read_text())
+        parquet_rows = pq.read_metadata(parquet).num_rows
+        parquet_sha256 = _sha256(parquet)
+    except (json.JSONDecodeError, OSError, pa.ArrowInvalid):
+        return None
+    valid = (
+        record.get("hour") == hour
+        and record.get("parquet") == parquet.name
+        and record.get("query_sha256") == query_sha256
+        and record.get("schema_version") == SCHEMA_VERSION
+        and isinstance(record.get("raw_rows"), int)
+        and record["raw_rows"] > 0
+        and isinstance(record.get("normalized_rows"), int)
+        and record["normalized_rows"] > 0
+        and record["raw_rows"] == record["normalized_rows"] == parquet_rows
+        and record.get("sha256") == parquet_sha256
+    )
+    return record if valid else None
 
 
 def _sha256(path: Path) -> str:
@@ -297,6 +393,101 @@ def _sha256(path: Path) -> str:
         for chunk in iter(lambda: handle.read(1 << 20), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def _text_sha256(value: str) -> str:
+    return hashlib.sha256(value.encode()).hexdigest()
+
+
+def _optional_float(value: Any) -> float | None:
+    return None if value is None or pd.isna(value) else float(value)
+
+
+def _milliseconds_as_seconds(value: Any) -> float | None:
+    return float(value) / 1000 if isinstance(value, (int, float)) else None
+
+
+def _peak_memory_bytes() -> int:
+    return int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024)
+
+
+def _safe_query_stats(stats: dict[str, Any]) -> dict[str, Any]:
+    allowed = {
+        "queryId",
+        "state",
+        "queuedTimeMillis",
+        "elapsedTimeMillis",
+        "cpuTimeMillis",
+        "wallTimeMillis",
+        "processedRows",
+        "processedBytes",
+        "peakMemoryBytes",
+    }
+    return {
+        key: value
+        for key, value in stats.items()
+        if key in allowed and isinstance(value, (str, int, float, bool, type(None)))
+    }
+
+
+def _git_state() -> dict[str, Any]:
+    try:
+        commit = subprocess.run(
+            ["git", "-C", str(REPOSITORY_ROOT), "rev-parse", "HEAD"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        dirty = bool(
+            subprocess.run(
+                ["git", "-C", str(REPOSITORY_ROOT), "status", "--porcelain"],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout
+        )
+    except (OSError, subprocess.CalledProcessError):
+        return {"commit": None, "dirty": None}
+    return {"commit": commit, "dirty": dirty}
+
+
+def _client_versions() -> dict[str, str]:
+    versions = {}
+    for distribution in ("pandas", "pyopensky", "trino"):
+        try:
+            versions[distribution] = importlib.metadata.version(distribution)
+        except importlib.metadata.PackageNotFoundError:
+            versions[distribution] = "unknown"
+    return versions
+
+
+def _load_completed_block(
+    block_dir: Path, records: dict[int, dict[str, Any]]
+) -> dict[str, Any] | None:
+    if not all((block_dir / name).is_file() for name in OUTPUT_FILENAMES):
+        return None
+    try:
+        json.loads((block_dir / "quality-report.json").read_text())
+        manifest = json.loads((block_dir / "ingestion-manifest.json").read_text())
+        normalized_rows = pq.read_metadata(
+            block_dir / "normalized.parquet"
+        ).num_rows
+        cleaned_rows = pq.read_metadata(block_dir / "cleaned.parquet").num_rows
+    except (json.JSONDecodeError, OSError, ValueError, pa.ArrowInvalid):
+        return None
+    expected_rows = sum(record["normalized_rows"] for record in records.values())
+    expected_hashes = {
+        str(hour): record["sha256"] for hour, record in records.items()
+    }
+    valid = (
+        manifest.get("normalized_rows") == normalized_rows == expected_rows
+        and manifest.get("cleaned_rows") == cleaned_rows
+        and manifest.get("schema_version") == SCHEMA_VERSION
+        and manifest.get("source_parameters", {}).get("partition_sha256")
+        == expected_hashes
+        and manifest.get("outputs") == {name: name for name in OUTPUT_FILENAMES}
+    )
+    return manifest if valid else None
 
 
 def main() -> None:
@@ -315,7 +506,14 @@ def main() -> None:
     if args.print_queries:
         print("\n\n".join(block_queries(manifest, args.block)))
         return
+    completion_marker = manifest.output_dir / args.block / "ingestion-manifest.json"
+    try:
+        previous_run_id = json.loads(completion_marker.read_text()).get("run_id")
+    except (json.JSONDecodeError, OSError):
+        previous_run_id = None
     result = extract_block(manifest, args.block)
+    if previous_run_id is not None and result.get("run_id") == previous_run_id:
+        print(f"Block {args.block} already complete; no queries submitted")
     for hour, rows in result["source_parameters"]["partition_rows"].items():
         print(f"hour {hour}: {rows:,} raw rows")
     print(f"Cleaned rows: {result['cleaned_rows']:,}")
